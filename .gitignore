@@ -1,0 +1,9 @@
+build/
+data/
+models/
+offram
+offram-*
+*.exe
+*.o
+*.dSYM/
+.DS_Store

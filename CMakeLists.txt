@@ -1,0 +1,118 @@
+cmake_minimum_required(VERSION 3.16)
+project(offram LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+foreach(_cfg IN ITEMS Debug Release RelWithDebInfo MinSizeRel)
+    string(TOUPPER "${_cfg}" _cfg_upper)
+    set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_${_cfg_upper} "${CMAKE_BINARY_DIR}/bin")
+endforeach()
+
+include(CheckCXXCompilerFlag)
+include(GNUInstallDirs)
+
+if(NOT CMAKE_CROSSCOMPILING)
+    set(_offram_native_default ON)
+else()
+    set(_offram_native_default OFF)
+endif()
+option(OFFRAM_NATIVE_ARCH "Enable native architecture tuning (-march=native)" ${_offram_native_default})
+
+if(OFFRAM_NATIVE_ARCH AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64)$")
+    set(_offram_avx2_default ON)
+else()
+    set(_offram_avx2_default OFF)
+endif()
+option(OFFRAM_ENABLE_AVX2 "Enable AVX2/FMA instructions on x86_64" ${_offram_avx2_default})
+
+find_package(Threads REQUIRED)
+if(NOT MSVC AND NOT APPLE)
+    find_package(OpenMP QUIET)
+endif()
+
+add_library(offram_core STATIC
+    src/io_common.cpp
+    src/io_macos.cpp
+    src/io_linux_uring.cpp
+    src/io_windows.cpp
+)
+target_include_directories(offram_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(offram_core PUBLIC Threads::Threads)
+
+if(MSVC)
+    target_compile_options(offram_core PUBLIC /O2 /W4 /EHsc /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS)
+    if(OFFRAM_ENABLE_AVX2 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64)$")
+        target_compile_options(offram_core PUBLIC /arch:AVX2)
+    endif()
+    check_cxx_compiler_flag("/openmp:llvm" OFFRAM_HAS_OPENMP_LLVM)
+    if(OFFRAM_HAS_OPENMP_LLVM)
+        target_compile_options(offram_core PUBLIC /openmp:llvm)
+    endif()
+else()
+    target_compile_options(offram_core PUBLIC $<$<NOT:$<CONFIG:Debug>>:-O3> -Wall -Wextra)
+    if(UNIX)
+        target_compile_options(offram_core PUBLIC -Werror)
+    endif()
+    if(APPLE)
+        enable_language(OBJCXX)
+        set(CMAKE_OBJCXX_STANDARD 20)
+        set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
+        set(CMAKE_OBJCXX_EXTENSIONS OFF)
+        if(OFFRAM_NATIVE_ARCH)
+            if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")
+                target_compile_options(offram_core PUBLIC -mcpu=native)
+            elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64)$")
+                target_compile_options(offram_core PUBLIC -march=native)
+            endif()
+        endif()
+        target_sources(offram_core PRIVATE src/metal_llm.mm)
+        set_source_files_properties(src/metal_llm.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+        target_link_libraries(offram_core PUBLIC "-framework Metal" "-framework Foundation")
+    else()
+        if(MINGW)
+            target_compile_definitions(offram_core PUBLIC NOMINMAX)
+            if(OFFRAM_ENABLE_AVX2 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64)$")
+                target_compile_options(offram_core PUBLIC -mavx2 -mfma -mf16c)
+            endif()
+        elseif(OFFRAM_NATIVE_ARCH)
+            target_compile_options(offram_core PUBLIC -march=native)
+        elseif(OFFRAM_ENABLE_AVX2 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64)$")
+            target_compile_options(offram_core PUBLIC -mavx2 -mfma -mf16c)
+        endif()
+        if(OpenMP_CXX_FOUND)
+            target_link_libraries(offram_core PUBLIC OpenMP::OpenMP_CXX)
+        endif()
+    endif()
+endif()
+
+set(OFFRAM_SOURCES
+    src/offram_cli.cpp
+    src/offram_http.cpp
+    src/gguf_model.cpp
+    src/compute_xplat.cpp
+)
+if(APPLE)
+    list(APPEND OFFRAM_SOURCES src/gpu_metal.mm)
+    set_source_files_properties(src/gpu_metal.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+endif()
+
+add_executable(offram ${OFFRAM_SOURCES})
+target_link_libraries(offram PRIVATE offram_core)
+if(APPLE)
+    target_link_libraries(offram PRIVATE "-framework Metal" "-framework Foundation")
+elseif(WIN32)
+    target_link_libraries(offram PRIVATE ws2_32)
+endif()
+
+add_executable(offram-test src/unit_tests.cpp src/offram_http.cpp src/gguf_model.cpp)
+target_link_libraries(offram-test PRIVATE offram_core)
+if(WIN32)
+    target_link_libraries(offram-test PRIVATE ws2_32)
+endif()
+
+enable_testing()
+add_test(NAME offram-test COMMAND offram-test)
+install(TARGETS offram RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
