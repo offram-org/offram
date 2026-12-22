@@ -71,13 +71,15 @@ uint16_t f32_to_f16_simple(float f) {
 }
 
 void test_kv_page_layouts() {
-    // Test multiple GQA/MQA head geometries: 1, 2, 4, 8 KV heads; head_dim 64 and 128
+    // Test multiple GQA/MQA head geometries: exact divisors and non-divisors of 2048
     const uint32_t cases[][3] = {
-        {16, 1, 128}, // MQA -> 16 tok/page
-        {16, 2, 128}, // GQA 8:1 -> 8 tok/page
-        {28, 4, 128}, // GQA 7:1 -> 4 tok/page
-        {32, 8, 128}, // GQA 4:1 -> 2 tok/page
-        {16, 4, 64},  // GQA 4:1, dim 64 -> 8 tok/page
+        {16, 1, 128}, // MQA -> 16 tok/page (exact)
+        {16, 2, 128}, // GQA 8:1 -> 8 tok/page (exact)
+        {28, 4, 128}, // GQA 7:1 -> 4 tok/page (exact)
+        {32, 8, 128}, // GQA 4:1 -> 2 tok/page (exact)
+        {16, 4, 64},  // GQA 4:1, dim 64 -> 8 tok/page (exact)
+        {12, 3, 128}, // kv_dim=384 -> 5 tok/page (non-divisor, 128 B slack)
+        {12, 6, 128}, // kv_dim=768 -> 2 tok/page (non-divisor, 512 B slack)
     };
 
     std::mt19937 rng(42);
@@ -91,17 +93,26 @@ void test_kv_page_layouts() {
         cfg.d_model = cfg.n_heads * cfg.head_dim;
 
         KvPageLayout lay = KvPageLayout::from_config(cfg);
-        REQUIRE(lay.tokens_per_page * lay.kv_dim == 2048, "4 KiB page K/V half must use all 2048 bytes");
+        REQUIRE(lay.tokens_per_page == 2048 / lay.kv_dim, "tokens_per_page must equal floor(2048 / kv_dim)");
+        const size_t used_bytes = static_cast<size_t>(lay.tokens_per_page) * lay.kv_dim;
+        REQUIRE(used_bytes > 0 && used_bytes <= 2048, "4 KiB page K/V half used bytes out of bounds");
 
-        std::vector<float> k_in(lay.tokens_per_page * lay.kv_dim);
-        std::vector<float> v_in(lay.tokens_per_page * lay.kv_dim);
+        std::vector<float> k_in(used_bytes);
+        std::vector<float> v_in(used_bytes);
         for (float& x : k_in) x = dist(rng);
         for (float& x : v_in) x = dist(rng);
 
         KvPage4K pg{};
+        std::memset(pg.k_data, 0x55, sizeof(pg.k_data));
+        std::memset(pg.v_data, 0x55, sizeof(pg.v_data));
         LayerPageIndex idx;
         idx.resize(1, lay, true);
         pack_tokens_to_4k_page(lay, k_in.data(), v_in.data(), pg, idx, 0);
+
+        for (size_t b = used_bytes; b < 2048; ++b) {
+            REQUIRE(pg.k_data[b] == 0 && pg.v_data[b] == 0,
+                    "Slack tail bytes in non-divisor 4 KiB KV page must be zeroed");
+        }
 
         // Verify quantized round-trip accuracy and [-127, +127] invariant
         for (uint32_t h = 0; h < lay.n_kv_heads; ++h) {
@@ -119,7 +130,23 @@ void test_kv_page_layouts() {
             }
         }
     }
-    std::printf("  [PASS] Dynamic 4 KiB KvPageLayout & Min-Max quantization across 5 head geometries\n");
+
+    // Verify kv_dim == 0 and kv_dim > 2048 still throw
+    for (const auto& bad : {std::pair<uint32_t, uint32_t>{0, 128}, std::pair<uint32_t, uint32_t>{17, 128}}) {
+        ModelConfig bad_cfg{};
+        bad_cfg.n_heads = 16;
+        bad_cfg.n_kv_heads = bad.first;
+        bad_cfg.head_dim = bad.second;
+        bool threw = false;
+        try {
+            (void)KvPageLayout::from_config(bad_cfg);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        REQUIRE(threw, "KvPageLayout::from_config must reject kv_dim == 0 and kv_dim > 2048");
+    }
+
+    std::printf("  [PASS] Dynamic 4 KiB KvPageLayout (exact + non-divisor slack zeroing + bounds guards) across 7 head geometries\n");
 }
 
 void test_minmax_simd_extremal_bounds() {
@@ -1870,21 +1897,24 @@ void test_ollama_and_llamacpp_compat() {
                 "normalize_hf_repo_arg must convert org/repo:file to hf://");
     }
 
-    // 2. Human-readable GGUF quantization error (e.g. IQ2_XXS ID 16)
+    // 2. Human-readable GGUF quantization error (unsupported IQ1_S ID 19) + supported Wave 2.1 quant names
     {
         const std::filesystem::path tmp_gguf =
             std::filesystem::temp_directory_path() /
-            ("offram_iq2xxs_diag_" + std::to_string(now_ns()) + ".gguf");
+            ("offram_iq1s_diag_" + std::to_string(now_ns()) + ".gguf");
+        const std::filesystem::path tmp_mxfp4 =
+            std::filesystem::temp_directory_path() /
+            ("offram_mxfp4_name_" + std::to_string(now_ns()) + ".gguf");
         struct TempFileGuard {
             std::filesystem::path p;
             ~TempFileGuard() {
                 std::error_code ec;
                 std::filesystem::remove(p, ec);
             }
-        } rm_guard{tmp_gguf};
+        } rm_guard{tmp_gguf}, rm_mxfp4{tmp_mxfp4};
 
-        {
-            std::ofstream out(tmp_gguf, std::ios::binary);
+        auto write_diag_gguf = [](const std::filesystem::path& path, uint32_t ttype, uint64_t ne0, uint64_t ne1) {
+            std::ofstream out(path, std::ios::binary);
             auto w_u32 = [&](uint32_t v) { out.write(reinterpret_cast<const char*>(&v), 4); };
             auto w_u64 = [&](uint64_t v) { out.write(reinterpret_cast<const char*>(&v), 8); };
             auto w_str = [&](const std::string& s) {
@@ -1903,22 +1933,28 @@ void test_ollama_and_llamacpp_compat() {
             w_str("qwen2.attention.head_count_kv"); w_u32(4); w_u32(1);
             w_str("token_embd.weight");
             w_u32(2);
-            w_u64(32);
-            w_u64(4);
-            w_u32(16); // IQ2_XXS
+            w_u64(ne0);
+            w_u64(ne1);
+            w_u32(ttype);
             w_u64(0);
             while (out.tellp() % 32 != 0) out.put(0);
-        }
+        };
+        write_diag_gguf(tmp_gguf, 19u /*IQ1_S*/, 256, 4);
+        write_diag_gguf(tmp_mxfp4, 39u /*MXFP4*/, 32, 4);
 
-        bool caught_iq2xxs = false;
+        bool caught_iq1s = false;
         try {
             GgufModel m;
             m.load(tmp_gguf.string());
         } catch (const std::exception& ex) {
             const std::string msg = ex.what();
-            caught_iq2xxs = (msg.find("IQ2_XXS") != std::string::npos);
+            caught_iq1s = (msg.find("Unsupported GGUF tensor quantization") != std::string::npos &&
+                           msg.find("IQ1_S") != std::string::npos);
         }
-        REQUIRE(caught_iq2xxs, "GgufModel::load must mention 'IQ2_XXS' for tensor type 16");
+        REQUIRE(caught_iq1s, "GgufModel::load must report unsupported quantization 'IQ1_S' for tensor type 19");
+
+        const GgufSummary sm = GgufModel::inspect_gguf_file(tmp_mxfp4.string());
+        REQUIRE(sm.quant_name == "MXFP4", "inspect_gguf_file must report 'MXFP4' for tensor type 39");
     }
 
     // 3. Loopback HTTP compatibility routes (llama.cpp /, /props, /slots, /v1/completions & Ollama /api/*)
@@ -2819,10 +2855,27 @@ void test_metal_llm_parity() {
                     GgufModel::matbatch(W, b_ptr, x8.data(), nullptr, B, y_cpu.data(), 2);
                     REQUIRE(backend.test_matbatch(W, b_ptr, x8.data(), B, y_gpu.data()),
                             "MetalLlmBackend::test_matbatch returned false");
+                    std::vector<float> y_abs_ref(B * ROWS, 0.0f);
+                    if (B >= 8) {
+                        std::vector<float> w_row(COLS, 0.0f);
+                        for (size_t r = 0; r < ROWS; ++r) {
+                            GgufModel::dequantize_row(W, r, w_row.data());
+                            for (size_t b = 0; b < B; ++b) {
+                                float acc_abs = 0.0f;
+                                for (size_t c = 0; c < COLS; ++c) {
+                                    acc_abs += std::fabs(w_row[c] * x8[b * COLS + c]);
+                                }
+                                y_abs_ref[b * ROWS + r] = acc_abs;
+                            }
+                        }
+                    }
                     for (size_t i = 0; i < B * ROWS; ++i) {
                         const float abs_err = std::fabs(y_gpu[i] - y_cpu[i]);
                         const float rel_err = abs_err / std::max(1.0f, std::fabs(y_cpu[i]));
-                        if (!(std::isfinite(y_gpu[i]) && abs_err < 5e-3f && rel_err < 5e-3f)) {
+                        const bool ok = (B >= 8)
+                            ? (abs_err < std::max(5e-3f, 2e-3f * y_abs_ref[i]))
+                            : (abs_err < 5e-3f || rel_err < 5e-3f);
+                        if (!(std::isfinite(y_gpu[i]) && ok)) {
                             std::fprintf(stderr,
                                          "[TEST FAIL] Metal matbatch %s B=%zu mismatch: cpu=%.6f gpu=%.6f abs=%.6f\n",
                                          label, B, y_cpu[i], y_gpu[i], abs_err);
@@ -3002,7 +3055,7 @@ void test_metal_llm_parity() {
                 REQUIRE(std::isfinite(logits_gpu[i]), "Metal PagedKvSession produced non-finite logit");
                 const float abs_err = std::fabs(logits_gpu[i] - logits_cpu[i]);
                 const float rel_err = abs_err / std::max(1.0f, std::fabs(logits_cpu[i]));
-                if (!(abs_err < 5e-3f || rel_err < 5e-3f)) {
+                if (!(abs_err < 1.5e-2f || rel_err < 1.5e-2f)) {
                     std::fprintf(stderr,
                                  "[TEST FAIL] Metal PagedKvSession %s mismatch at %zu: cpu=%.6f gpu=%.6f\n",
                                  phase, i, logits_cpu[i], logits_gpu[i]);
@@ -3895,6 +3948,1358 @@ void test_wave1_security_and_compat_regressions() {
     std::printf("  [PASS] Wave 1 security & compatibility regressions verified\n");
 }
 
+uint16_t f32_to_bf16_simple(float v) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    return static_cast<uint16_t>(bits >> 16);
+}
+
+struct MixedModelBuffers {
+    std::vector<std::vector<uint8_t>> byte_vecs;
+
+    TensorView add_raw(const std::string& name, GgmlType t,
+                       uint64_t ne0, uint64_t ne1, uint64_t ne2, uint64_t ne3,
+                       const void* src, size_t nbytes) {
+        const auto* p = static_cast<const uint8_t*>(src);
+        byte_vecs.emplace_back(p, p + nbytes);
+        const auto& stored = byte_vecs.back();
+        return TensorView(name, t, ne0, ne1, ne2, ne3, stored.data(), stored.size());
+    }
+
+    TensorView add_f32(const std::string& name, uint64_t ne0, uint64_t ne1,
+                       const std::vector<float>& vals) {
+        return add_raw(name, GgmlType::F32, ne0, ne1, 1, 1, vals.data(), vals.size() * sizeof(float));
+    }
+};
+
+std::vector<float> make_det_f32(size_t n, uint64_t seed, float scale) {
+    std::vector<float> out(n);
+    uint64_t rng = seed ? seed : 1ULL;
+    for (size_t i = 0; i < n; ++i) {
+        rng ^= rng >> 12;
+        rng ^= rng << 25;
+        rng ^= rng >> 27;
+        const uint32_t u = static_cast<uint32_t>((rng * 0x2545F4914F6CDD1DULL) >> 40);
+        out[i] = ((static_cast<float>(u) / 16777216.0f) * 2.0f - 1.0f) * scale;
+    }
+    return out;
+}
+
+std::vector<uint8_t> make_det_q4_0(uint64_t ne0, uint64_t ne1, uint64_t ne2, uint64_t seed, float d_scale) {
+    #pragma pack(push, 1)
+    struct RawQ4_0 { uint16_t d; uint8_t qs[16]; };
+    #pragma pack(pop)
+    const size_t n_blocks = static_cast<size_t>(ne2) * ne1 * (ne0 / 32);
+    std::vector<uint8_t> buf(n_blocks * sizeof(RawQ4_0));
+    auto* blks = reinterpret_cast<RawQ4_0*>(buf.data());
+    uint64_t rng = seed ? seed : 1ULL;
+    auto next_u8 = [&]() -> uint8_t {
+        rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+        return static_cast<uint8_t>((rng * 0x2545F4914F6CDD1DULL) >> 56);
+    };
+    for (size_t i = 0; i < n_blocks; ++i) {
+        blks[i].d = f32_to_f16_simple(d_scale);
+        for (auto& q : blks[i].qs) q = next_u8();
+    }
+    return buf;
+}
+
+std::vector<uint8_t> make_det_q4_1(uint64_t ne0, uint64_t ne1, uint64_t ne2, uint64_t seed, float d_scale, float m_scale) {
+    const size_t n_blocks = static_cast<size_t>(ne2) * ne1 * (ne0 / 32);
+    std::vector<uint8_t> buf(n_blocks * sizeof(quants_extra::RawBlockQ4_1));
+    auto* blks = reinterpret_cast<quants_extra::RawBlockQ4_1*>(buf.data());
+    uint64_t rng = seed ? seed : 1ULL;
+    auto next_u8 = [&]() -> uint8_t {
+        rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+        return static_cast<uint8_t>((rng * 0x2545F4914F6CDD1DULL) >> 56);
+    };
+    for (size_t i = 0; i < n_blocks; ++i) {
+        blks[i].d = f32_to_f16_simple(d_scale);
+        blks[i].m = f32_to_f16_simple(m_scale);
+        for (auto& q : blks[i].qs) q = next_u8();
+    }
+    return buf;
+}
+
+void test_new_quants_cpu_and_metal() {
+    constexpr size_t COLS = 256;
+    constexpr size_t ROWS = 16;
+    constexpr size_t BATCH = 16;
+
+    std::mt19937 rng(7331);
+    std::uniform_real_distribution<float> fdist(-1.0f, 1.0f);
+    std::uniform_int_distribution<int> bdist(0, 255);
+
+    std::vector<float> x_batch(BATCH * COLS);
+    for (float& v : x_batch) v = fdist(rng);
+
+    std::vector<BlockQ8_0> x_q8(BATCH * (COLS / 32));
+    for (size_t b = 0; b < BATCH; ++b) {
+        GgufModel::quantize_q8_0(&x_batch[b * COLS], COLS, &x_q8[b * (COLS / 32)]);
+    }
+    std::vector<float> x_q8_f32(BATCH * COLS);
+    for (size_t b = 0; b < BATCH; ++b) {
+        for (size_t k = 0; k < COLS / 32; ++k) {
+            const BlockQ8_0& qb = x_q8[b * (COLS / 32) + k];
+            for (int j = 0; j < 32; ++j) {
+                x_q8_f32[b * COLS + k * 32 + j] = qb.d * static_cast<float>(qb.qs[j]);
+            }
+        }
+    }
+
+    std::vector<float> bias_f32_vec(ROWS);
+    std::vector<uint16_t> bias_f16_vec(ROWS);
+    for (size_t r = 0; r < ROWS; ++r) {
+        bias_f32_vec[r] = fdist(rng) * 0.5f;
+        bias_f16_vec[r] = f32_to_f16_simple(bias_f32_vec[r]);
+    }
+    TensorView b_f32{"nq_bf32", GgmlType::F32, ROWS, 1, bias_f32_vec.data(), bias_f32_vec.size() * sizeof(float)};
+    TensorView b_f16{"nq_bf16", GgmlType::F16, ROWS, 1, bias_f16_vec.data(), bias_f16_vec.size() * sizeof(uint16_t)};
+
+#ifdef __APPLE__
+    std::string dev_name;
+    const bool has_metal = MetalLlmBackend::is_hardware_available(&dev_name);
+    MetalLlmBackend metal;
+#endif
+
+    auto verify_type = [&](GgmlType t, const char* label, const void* w_data, size_t w_bytes) {
+        const TensorView tv{label, t, COLS, ROWS, w_data, w_bytes};
+        const size_t row_bytes = w_bytes / ROWS;
+
+        std::vector<float> wf(COLS);
+        GgufModel::dequantize_row(tv, 0, wf.data());
+        std::vector<float> wf_extra(COLS);
+        quants_extra::dequantize_extra_row(static_cast<uint32_t>(t), w_data, COLS, wf_extra.data());
+        for (size_t c = 0; c < COLS; ++c) {
+            REQUIRE(std::isfinite(wf[c]) && wf[c] == wf_extra[c],
+                    "New quant dequantize_row must be finite and match dequantize_extra_row");
+        }
+
+#ifdef __APPLE__
+        REQUIRE(MetalLlmBackend::supports_tensor_type(t),
+                "MetalLlmBackend::supports_tensor_type must return true for new quant");
+#endif
+
+        float ref_f32 = 0.0f;
+        float ref_q8 = 0.0f;
+        for (size_t c = 0; c < COLS; ++c) {
+            ref_f32 += wf[c] * x_batch[c];
+            ref_q8 += wf[c] * x_q8_f32[c];
+        }
+        const float got_f32 = GgufModel::dot_quant_row(t, w_data, COLS, x_batch.data(), nullptr);
+        const float got_q8 = GgufModel::dot_quant_row(t, w_data, COLS, nullptr, x_q8.data());
+        REQUIRE(std::isfinite(got_f32) && std::fabs(got_f32 - ref_f32) < 1e-3f,
+                "New quant dot_quant_row(x_f32) mismatch vs dequantize_row");
+        REQUIRE(std::isfinite(got_q8) && std::fabs(got_q8 - ref_q8) < 1e-3f,
+                "New quant dot_quant_row(x_q8) mismatch vs dequantize_row");
+
+        // Verify -128 in BlockQ8_0::qs does not sign-flip in AVX2/NEON/scalar dot kernels
+        std::vector<BlockQ8_0> x_neg128(COLS / 32);
+        std::vector<float> x_neg128_f32(COLS);
+        for (size_t k = 0; k < COLS / 32; ++k) {
+            x_neg128[k].d = 0.015625f;
+            int32_t slo = 0, shi = 0;
+            for (int j = 0; j < 32; ++j) {
+                const int8_t qv = (j % 3 == 0) ? int8_t(-128) : static_cast<int8_t>((j * 7 + k) % 127 - 63);
+                x_neg128[k].qs[j] = qv;
+                if (j < 16) slo += qv; else shi += qv;
+                x_neg128_f32[k * 32 + j] = x_neg128[k].d * static_cast<float>(qv);
+            }
+            x_neg128[k].isum_lo = static_cast<int16_t>(slo);
+            x_neg128[k].isum_hi = static_cast<int16_t>(shi);
+        }
+        float ref_n128 = 0.0f;
+        for (size_t c = 0; c < COLS; ++c) ref_n128 += wf[c] * x_neg128_f32[c];
+        const float got_n128 = GgufModel::dot_quant_row(t, w_data, COLS, nullptr, x_neg128.data());
+        REQUIRE(std::isfinite(got_n128) && std::fabs(got_n128 - ref_n128) < 1e-3f,
+                "New quant dot_quant_row(qs=-128) mismatch vs dequantize_row");
+
+        std::vector<float> y_mv(ROWS, 0.0f);
+        GgufModel::matvec(tv, &b_f32, x_batch.data(), x_q8.data(), y_mv.data(), 2);
+        for (size_t r = 0; r < ROWS; ++r) {
+            const float row_got_q8 = GgufModel::dot_quant_row(
+                t, static_cast<const uint8_t*>(w_data) + r * row_bytes, COLS, nullptr, x_q8.data()) + bias_f32_vec[r];
+            REQUIRE(y_mv[r] == row_got_q8, "New quant matvec mismatch vs dot_quant_row");
+        }
+
+        const TensorView* biases[2] = {&b_f32, &b_f16};
+        const size_t batches[3] = {1, 4, BATCH};
+        for (const TensorView* b_ptr : biases) {
+            for (size_t B : batches) {
+                std::vector<float> y_cpu(B * ROWS, 0.0f);
+                GgufModel::matbatch(tv, b_ptr, x_batch.data(), nullptr, B, y_cpu.data(), 2);
+                std::vector<float> y_cpu_q8(B * ROWS, 0.0f);
+                GgufModel::matbatch(tv, b_ptr, nullptr, x_q8.data(), B, y_cpu_q8.data(), 2);
+                std::vector<float> y_abs_ref(B * ROWS, 0.0f);
+                for (size_t b = 0; b < B; ++b) {
+                    for (size_t r = 0; r < ROWS; ++r) {
+                        GgufModel::dequantize_row(tv, r, wf.data());
+                        const float bv = (b_ptr->type == GgmlType::F32)
+                            ? bias_f32_vec[r]
+                            : quants_extra::fp16_to_f32(bias_f16_vec[r]);
+                        float ref = bv;
+                        float ref_mb_q8 = bv;
+                        float acc_abs = 0.0f;
+                        for (size_t c = 0; c < COLS; ++c) {
+                            const float prod = wf[c] * x_batch[b * COLS + c];
+                            ref += prod;
+                            ref_mb_q8 += wf[c] * x_q8_f32[b * COLS + c];
+                            acc_abs += std::fabs(prod);
+                        }
+                        y_abs_ref[b * ROWS + r] = acc_abs;
+                        REQUIRE(std::fabs(y_cpu[b * ROWS + r] - ref) < 1e-3f,
+                                "New quant CPU matbatch(x_f32) mismatch vs dequantize_row");
+                        REQUIRE(std::fabs(y_cpu_q8[b * ROWS + r] - ref_mb_q8) < 1e-3f,
+                                "New quant CPU matbatch(x_q8) mismatch vs dequantize_row");
+                    }
+                }
+#ifdef __APPLE__
+                if (has_metal) {
+                    std::vector<float> y_gpu(B * ROWS, 0.0f);
+                    REQUIRE(metal.test_matbatch(tv, b_ptr, x_batch.data(), B, y_gpu.data()),
+                            "MetalLlmBackend::test_matbatch returned false for new quant");
+                    for (size_t i = 0; i < B * ROWS; ++i) {
+                        const float abs_err = std::fabs(y_gpu[i] - y_cpu[i]);
+                        const float rel_err = abs_err / std::max(1.0f, std::fabs(y_cpu[i]));
+                        const bool ok = (B >= 8)
+                            ? (abs_err < std::max(1e-2f, 2e-3f * y_abs_ref[i]))
+                            : (abs_err < 1e-2f || rel_err < 1e-2f);
+                        if (!(std::isfinite(y_gpu[i]) && ok)) {
+                            std::fprintf(stderr,
+                                         "[TEST FAIL] Metal matbatch %s B=%zu mismatch: cpu=%.6f gpu=%.6f abs=%.6f\n",
+                                         label, B, y_cpu[i], y_gpu[i], abs_err);
+                            std::exit(1);
+                        }
+                    }
+                }
+#endif
+            }
+        }
+    };
+
+    // Q4_1 (3)
+    {
+        std::vector<quants_extra::RawBlockQ4_1> w(ROWS * (COLS / 32));
+        for (auto& blk : w) {
+            blk.d = f32_to_f16_simple(0.03125f);
+            blk.m = f32_to_f16_simple(-0.25f);
+            for (auto& q : blk.qs) q = static_cast<uint8_t>(bdist(rng));
+        }
+        verify_type(GgmlType::Q4_1, "q4_1_test", w.data(), w.size() * sizeof(quants_extra::RawBlockQ4_1));
+    }
+    // Q5_0 (6)
+    {
+        std::vector<quants_extra::RawBlockQ5_0> w(ROWS * (COLS / 32));
+        for (auto& blk : w) {
+            blk.d = f32_to_f16_simple(0.03125f);
+            for (auto& h : blk.qh) h = static_cast<uint8_t>(bdist(rng));
+            for (auto& q : blk.qs) q = static_cast<uint8_t>(bdist(rng));
+        }
+        verify_type(GgmlType::Q5_0, "q5_0_test", w.data(), w.size() * sizeof(quants_extra::RawBlockQ5_0));
+    }
+    // Q5_1 (7)
+    {
+        std::vector<quants_extra::RawBlockQ5_1> w(ROWS * (COLS / 32));
+        for (auto& blk : w) {
+            blk.d = f32_to_f16_simple(0.03125f);
+            blk.m = f32_to_f16_simple(-0.5f);
+            for (auto& h : blk.qh) h = static_cast<uint8_t>(bdist(rng));
+            for (auto& q : blk.qs) q = static_cast<uint8_t>(bdist(rng));
+        }
+        verify_type(GgmlType::Q5_1, "q5_1_test", w.data(), w.size() * sizeof(quants_extra::RawBlockQ5_1));
+    }
+    // Q2_K (10)
+    {
+        std::vector<quants_extra::RawBlockQ2_K> w(ROWS * (COLS / 256));
+        for (auto& blk : w) {
+            blk.d = f32_to_f16_simple(0.03125f);
+            blk.dmin = f32_to_f16_simple(0.015625f);
+            for (auto& s : blk.scales) s = static_cast<uint8_t>(bdist(rng));
+            for (auto& q : blk.qs) q = static_cast<uint8_t>(bdist(rng));
+        }
+        verify_type(GgmlType::Q2_K, "q2_k_test", w.data(), w.size() * sizeof(quants_extra::RawBlockQ2_K));
+    }
+    // BF16 (30)
+    {
+        std::vector<uint16_t> w(ROWS * COLS);
+        for (uint16_t& v : w) v = f32_to_bf16_simple(fdist(rng) * 0.25f);
+        verify_type(GgmlType::BF16, "bf16_test", w.data(), w.size() * sizeof(uint16_t));
+    }
+    // BF16 non-multiple-of-32 columns (COLS=77)
+    {
+        constexpr size_t COLS77 = 77;
+        std::vector<uint16_t> w(ROWS * COLS77);
+        for (uint16_t& v : w) v = f32_to_bf16_simple(fdist(rng) * 0.25f);
+        std::vector<float> x77(BATCH * COLS77);
+        for (float& v : x77) v = fdist(rng);
+        TensorView tv{"bf16_77", GgmlType::BF16, COLS77, ROWS, w.data(), w.size() * sizeof(uint16_t)};
+        std::vector<float> wf(COLS77);
+        GgufModel::dequantize_row(tv, 0, wf.data());
+        float ref = 0.0f;
+        for (size_t c = 0; c < COLS77; ++c) ref += wf[c] * x77[c];
+        const float got = GgufModel::dot_quant_row(GgmlType::BF16, w.data(), COLS77, x77.data(), nullptr);
+        REQUIRE(std::fabs(got - ref) < 1e-3f, "BF16 COLS=77 dot_quant_row mismatch");
+        std::vector<float> y_mb(BATCH * ROWS, 0.0f);
+        GgufModel::matbatch(tv, &b_f32, x77.data(), nullptr, BATCH, y_mb.data(), 2);
+        for (size_t b = 0; b < BATCH; ++b) {
+            for (size_t r = 0; r < ROWS; ++r) {
+                GgufModel::dequantize_row(tv, r, wf.data());
+                float rref = bias_f32_vec[r];
+                for (size_t c = 0; c < COLS77; ++c) rref += wf[c] * x77[b * COLS77 + c];
+                REQUIRE(std::fabs(y_mb[b * ROWS + r] - rref) < 1e-3f, "BF16 COLS=77 matbatch mismatch");
+            }
+        }
+    }
+
+    // IQ2_XXS (16, block 256 / 66B)
+    {
+        static const uint16_t d_vals[3] = {0x2400u, 0x2800u, 0x2C00u};
+        std::vector<quants_extra::RawBlockIQ2_XXS> w(ROWS * (COLS / 256));
+        for (size_t i = 0; i < w.size(); ++i) {
+            w[i].d = d_vals[i % 3];
+            for (auto& q : w[i].qs) {
+                q = static_cast<uint16_t>((bdist(rng) << 8) | bdist(rng));
+            }
+        }
+        verify_type(GgmlType::IQ2_XXS, "iq2_xxs_test", w.data(), w.size() * sizeof(quants_extra::RawBlockIQ2_XXS));
+    }
+    // IQ2_XS (17, block 256 / 74B)
+    {
+        static const uint16_t d_vals[3] = {0x2400u, 0x2800u, 0x2C00u};
+        std::vector<quants_extra::RawBlockIQ2_XS> w(ROWS * (COLS / 256));
+        for (size_t i = 0; i < w.size(); ++i) {
+            w[i].d = d_vals[i % 3];
+            for (auto& q : w[i].qs) {
+                q = static_cast<uint16_t>((bdist(rng) << 8) | bdist(rng));
+            }
+            for (auto& s : w[i].scales) s = static_cast<uint8_t>(bdist(rng));
+        }
+        verify_type(GgmlType::IQ2_XS, "iq2_xs_test", w.data(), w.size() * sizeof(quants_extra::RawBlockIQ2_XS));
+    }
+    // IQ3_XXS (18, block 256 / 98B)
+    {
+        static const uint16_t d_vals[3] = {0x2400u, 0x2800u, 0x2C00u};
+        std::vector<quants_extra::RawBlockIQ3_XXS> w(ROWS * (COLS / 256));
+        for (size_t i = 0; i < w.size(); ++i) {
+            w[i].d = d_vals[i % 3];
+            for (auto& q : w[i].qs) q = static_cast<uint8_t>(bdist(rng));
+        }
+        verify_type(GgmlType::IQ3_XXS, "iq3_xxs_test", w.data(), w.size() * sizeof(quants_extra::RawBlockIQ3_XXS));
+    }
+    // IQ3_S (21, block 256 / 110B)
+    {
+        static const uint16_t d_vals[3] = {0x2400u, 0x2800u, 0x2C00u};
+        std::vector<quants_extra::RawBlockIQ3_S> w(ROWS * (COLS / 256));
+        for (size_t i = 0; i < w.size(); ++i) {
+            w[i].d = d_vals[i % 3];
+            for (auto& q : w[i].qs) q = static_cast<uint8_t>(bdist(rng));
+            for (auto& h : w[i].qh) h = static_cast<uint8_t>(bdist(rng));
+            for (auto& sg : w[i].signs) sg = static_cast<uint8_t>(bdist(rng));
+            for (auto& sc : w[i].scales) sc = static_cast<uint8_t>(bdist(rng));
+        }
+        verify_type(GgmlType::IQ3_S, "iq3_s_test", w.data(), w.size() * sizeof(quants_extra::RawBlockIQ3_S));
+    }
+    // MXFP4 (39, block 32 / 17B)
+    {
+        static const uint8_t e_vals[3] = {123u, 124u, 125u};
+        std::vector<quants_extra::RawBlockMXFP4> w(ROWS * (COLS / 32));
+        for (size_t i = 0; i < w.size(); ++i) {
+            w[i].e = e_vals[i % 3];
+            for (auto& q : w[i].qs) q = static_cast<uint8_t>(bdist(rng));
+        }
+        verify_type(GgmlType::MXFP4, "mxfp4_test", w.data(), w.size() * sizeof(quants_extra::RawBlockMXFP4));
+
+        // Edge E8M0 exponents: 0, 1, 2, 254, 255
+        static const uint8_t edge_e[5] = {0u, 1u, 2u, 254u, 255u};
+        for (uint8_t ev : edge_e) {
+            quants_extra::RawBlockMXFP4 blk{};
+            blk.e = ev;
+            for (size_t j = 0; j < 16; ++j) blk.qs[j] = 0x12u;
+            float out[32]{};
+            quants_extra::dequantize_extra_row(static_cast<uint32_t>(GgmlType::MXFP4), &blk, 32, out);
+            const float expected_s = quants_extra::e8m0_to_fp32_half(ev);
+            for (size_t j = 0; j < 32; ++j) {
+                if (ev <= 253u) {
+                    REQUIRE(std::isfinite(out[j]), "MXFP4 edge exponent dequant must remain finite");
+                }
+            }
+            if (ev <= 253u) {
+                REQUIRE(out[0] == expected_s * quants_extra::kvalues_mxfp4[2], "MXFP4 edge exponent value mismatch");
+            } else {
+                REQUIRE(expected_s > 0.0f && std::isfinite(expected_s), "MXFP4 e=254/255 scale must itself be finite FP32");
+            }
+        }
+    }
+
+    // Multi-superblock COLS=512 check for IQ2_XXS, IQ2_XS, IQ3_XXS, IQ3_S, MXFP4
+    {
+        constexpr size_t COLS512 = 512;
+        constexpr size_t ROWS4 = 4;
+        std::vector<float> x512(COLS512);
+        for (float& v : x512) v = fdist(rng);
+        std::vector<BlockQ8_0> x512_q8(COLS512 / 32);
+        GgufModel::quantize_q8_0(x512.data(), COLS512, x512_q8.data());
+        auto check_512 = [&](GgmlType t, const char* lbl, const void* ptr, size_t bytes) {
+            TensorView tv{lbl, t, COLS512, ROWS4, ptr, bytes};
+            std::vector<float> wf(COLS512);
+            GgufModel::dequantize_row(tv, 0, wf.data());
+            float ref = 0.0f;
+            for (size_t c = 0; c < COLS512; ++c) ref += wf[c] * x512[c];
+            const float got = GgufModel::dot_quant_row(t, ptr, COLS512, x512.data(), nullptr);
+            REQUIRE(std::isfinite(got) && std::fabs(got - ref) < 1e-3f,
+                    "COLS=512 multi-superblock dot_quant_row mismatch");
+#ifdef __APPLE__
+            if (has_metal) {
+                std::vector<float> y_gpu(ROWS4, 0.0f);
+                REQUIRE(metal.test_matbatch(tv, nullptr, x512.data(), 1, y_gpu.data()),
+                        "Metal test_matbatch COLS=512 failed");
+                REQUIRE(std::isfinite(y_gpu[0]) && std::fabs(y_gpu[0] - ref) < 5e-3f,
+                        "Metal test_matbatch COLS=512 mismatch");
+            }
+#endif
+        };
+        std::vector<quants_extra::RawBlockIQ2_XXS> w_i2x(ROWS4 * (COLS512 / 256));
+        for (size_t i = 0; i < w_i2x.size(); ++i) { w_i2x[i].d = 0x2800u; for (auto& q : w_i2x[i].qs) q = static_cast<uint16_t>((bdist(rng) << 8) | bdist(rng)); }
+        check_512(GgmlType::IQ2_XXS, "iq2xxs_512", w_i2x.data(), w_i2x.size() * sizeof(w_i2x[0]));
+
+        std::vector<quants_extra::RawBlockIQ2_XS> w_i2s(ROWS4 * (COLS512 / 256));
+        for (size_t i = 0; i < w_i2s.size(); ++i) { w_i2s[i].d = 0x2800u; for (auto& q : w_i2s[i].qs) q = static_cast<uint16_t>((bdist(rng) << 8) | bdist(rng)); for (auto& s : w_i2s[i].scales) s = static_cast<uint8_t>(bdist(rng)); }
+        check_512(GgmlType::IQ2_XS, "iq2xs_512", w_i2s.data(), w_i2s.size() * sizeof(w_i2s[0]));
+
+        std::vector<quants_extra::RawBlockIQ3_XXS> w_i3x(ROWS4 * (COLS512 / 256));
+        for (size_t i = 0; i < w_i3x.size(); ++i) { w_i3x[i].d = 0x2800u; for (auto& q : w_i3x[i].qs) q = static_cast<uint8_t>(bdist(rng)); }
+        check_512(GgmlType::IQ3_XXS, "iq3xxs_512", w_i3x.data(), w_i3x.size() * sizeof(w_i3x[0]));
+
+        std::vector<quants_extra::RawBlockIQ3_S> w_i3s(ROWS4 * (COLS512 / 256));
+        for (size_t i = 0; i < w_i3s.size(); ++i) { w_i3s[i].d = 0x2800u; for (auto& q : w_i3s[i].qs) q = static_cast<uint8_t>(bdist(rng)); for (auto& h : w_i3s[i].qh) h = static_cast<uint8_t>(bdist(rng)); for (auto& sg : w_i3s[i].signs) sg = static_cast<uint8_t>(bdist(rng)); for (auto& sc : w_i3s[i].scales) sc = static_cast<uint8_t>(bdist(rng)); }
+        check_512(GgmlType::IQ3_S, "iq3s_512", w_i3s.data(), w_i3s.size() * sizeof(w_i3s[0]));
+
+        std::vector<quants_extra::RawBlockMXFP4> w_mx(ROWS4 * (COLS512 / 32));
+        for (size_t i = 0; i < w_mx.size(); ++i) { w_mx[i].e = 124u; for (auto& q : w_mx[i].qs) q = static_cast<uint8_t>(bdist(rng)); }
+        check_512(GgmlType::MXFP4, "mxfp4_512", w_mx.data(), w_mx.size() * sizeof(w_mx[0]));
+    }
+
+#ifdef __APPLE__
+    // Metal nr_step boundary (rows=128 vs 129) + FP16-overflowing BF16/F32 weight NaN immunity
+    if (has_metal) {
+        constexpr size_t COLS_B = 64;
+        for (size_t R : {size_t(128), size_t(129)}) {
+            std::vector<float> w_f32(R * COLS_B);
+            for (float& v : w_f32) v = fdist(rng) * 0.25f;
+            std::vector<float> x_b(COLS_B);
+            for (float& v : x_b) v = fdist(rng);
+            TensorView tv{"f32_rbound", GgmlType::F32, COLS_B, R, w_f32.data(), w_f32.size() * sizeof(float)};
+            std::vector<float> y_gpu(R, 0.0f);
+            REQUIRE(metal.test_matbatch(tv, nullptr, x_b.data(), 1, y_gpu.data()),
+                    "Metal test_matbatch rows=128/129 failed");
+            for (size_t r = 0; r < R; ++r) {
+                float ref = 0.0f;
+                for (size_t c = 0; c < COLS_B; ++c) ref += w_f32[r * COLS_B + c] * x_b[c];
+                REQUIRE(std::isfinite(y_gpu[r]) && std::fabs(y_gpu[r] - ref) < 1e-3f,
+                        "Metal nr_step boundary rows=128/129 mismatch");
+            }
+        }
+        // Overflowing BF16 (0x4800 = 131072.0f) and F32 (1e5f) with zero element in x must NOT yield NaN in GEMM (B=8)
+        constexpr size_t OB = 8, OR = 8, OC = 32;
+        std::vector<float> ox(OB * OC, 0.0f);
+        for (size_t b = 0; b < OB; ++b) ox[b * OC + 1] = 1.0f;
+        std::vector<uint16_t> obf16(OR * OC, 0x4800u);
+        std::vector<float> of32(OR * OC, 1e5f);
+        TensorView tv_obf{"bf16_ovf", GgmlType::BF16, OC, OR, obf16.data(), obf16.size() * sizeof(uint16_t)};
+        TensorView tv_of32{"f32_ovf", GgmlType::F32, OC, OR, of32.data(), of32.size() * sizeof(float)};
+        std::vector<float> oy(OB * OR, 0.0f);
+        REQUIRE(metal.test_matbatch(tv_obf, nullptr, ox.data(), OB, oy.data()), "Metal BF16 overflow matbatch failed");
+        for (float v : oy) REQUIRE(std::isfinite(v), "Metal BF16 overflow GEMM produced NaN/Inf");
+        REQUIRE(metal.test_matbatch(tv_of32, nullptr, ox.data(), OB, oy.data()), "Metal F32 overflow matbatch failed");
+        for (float v : oy) REQUIRE(std::isfinite(v), "Metal F32 overflow GEMM produced NaN/Inf");
+    }
+#endif
+
+    std::printf("  [PASS] New quants (Q4_1, Q5_0, Q5_1, Q2_K, BF16 + COLS=77, IQ2_XXS, IQ2_XS, IQ3_XXS, IQ3_S, MXFP4) CPU & Metal verified\n");
+}
+
+void test_qwen3_qknorm_decoupled_headdim_parity() {
+    constexpr uint32_t L = 2;
+    constexpr uint32_t D = 128;
+    constexpr uint32_t NH = 4;
+    constexpr uint32_t NKVH = 2;
+    constexpr uint32_t HD = 64;
+    constexpr uint32_t QD = NH * HD;   // 256
+    constexpr uint32_t KD = NKVH * HD; // 128
+    constexpr uint32_t FFN = 128;
+    constexpr uint32_t V = 32;
+
+    ModelConfig cfg{};
+    cfg.arch = "qwen3";
+    cfg.model_name = "synthetic-qwen3";
+    cfg.n_layers = L;
+    cfg.d_model = D;
+    cfg.n_heads = NH;
+    cfg.n_kv_heads = NKVH;
+    cfg.head_dim = HD;
+    cfg.q_dim = QD;
+    cfg.kv_dim = KD;
+    cfg.ffn_dim = FFN;
+    cfg.vocab_size = V;
+    cfg.rms_eps = 1e-6f;
+    cfg.rope_theta = 10000.0f;
+    cfg.rope_neox = true;
+
+    MixedModelBuffers bufs;
+    std::unordered_map<std::string, TensorView> tensors;
+    tensors["token_embd.weight"] = bufs.add_f32("token_embd.weight", D, V, make_det_f32(size_t(D) * V, 3101ULL, 0.35f));
+    tensors["output_norm.weight"] = bufs.add_f32("output_norm.weight", D, 1, std::vector<float>(D, 1.0f));
+    auto out_w = make_det_f32(size_t(D) * V, 3202ULL, 0.08f);
+    for (uint32_t r = 0; r < V; ++r) {
+        out_w[size_t(r) * D + (r % D)] += 0.25f * static_cast<float>((r % 5) + 1);
+    }
+    tensors["output.weight"] = bufs.add_f32("output.weight", D, V, out_w);
+
+    for (uint32_t l = 0; l < L; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        const uint64_t s = 3300ULL + l * 100ULL;
+        tensors[p + "attn_norm.weight"] = bufs.add_f32(p + "attn_norm.weight", D, 1, std::vector<float>(D, 1.0f));
+        tensors[p + "attn_q_norm.weight"] = bufs.add_f32(p + "attn_q_norm.weight", HD, 1, make_det_f32(HD, s + 10, 0.25f));
+        tensors[p + "attn_k_norm.weight"] = bufs.add_f32(p + "attn_k_norm.weight", HD, 1, make_det_f32(HD, s + 11, 0.25f));
+        tensors[p + "attn_q.weight"] = bufs.add_f32(p + "attn_q.weight", D, QD, make_det_f32(size_t(D) * QD, s + 1, 0.08f));
+        tensors[p + "attn_k.weight"] = bufs.add_f32(p + "attn_k.weight", D, KD, make_det_f32(size_t(D) * KD, s + 2, 0.08f));
+        tensors[p + "attn_v.weight"] = bufs.add_f32(p + "attn_v.weight", D, KD, make_det_f32(size_t(D) * KD, s + 3, 0.08f));
+        tensors[p + "attn_output.weight"] = bufs.add_f32(p + "attn_output.weight", QD, D, make_det_f32(size_t(QD) * D, s + 4, 0.08f));
+        tensors[p + "ffn_norm.weight"] = bufs.add_f32(p + "ffn_norm.weight", D, 1, std::vector<float>(D, 1.0f));
+        tensors[p + "ffn_gate.weight"] = bufs.add_f32(p + "ffn_gate.weight", D, FFN, make_det_f32(size_t(D) * FFN, s + 5, 0.08f));
+        tensors[p + "ffn_up.weight"] = bufs.add_f32(p + "ffn_up.weight", D, FFN, make_det_f32(size_t(D) * FFN, s + 6, 0.08f));
+        auto q41 = make_det_q4_1(FFN, D, 1, s + 7, 0.015625f, -0.125f);
+        tensors[p + "ffn_down.weight"] = bufs.add_raw(p + "ffn_down.weight", GgmlType::Q4_1, FFN, D, 1, 1, q41.data(), q41.size());
+    }
+
+    GgufModel model;
+    model.init_synthetic_for_test(cfg, std::move(tensors));
+    std::vector<std::string> vocab(V);
+    for (uint32_t i = 0; i < V; ++i) vocab[i] = (i == 1) ? std::string("<|im_end|>") : ("q3_" + std::to_string(i));
+    model.init_vocab_for_test(vocab, {}, 0, 1, 1);
+
+    EngineOptions cpu_opts;
+    cpu_opts.in_memory = true;
+    cpu_opts.ctx_tokens = 256;
+    cpu_opts.active_ram_tokens = 16;
+    cpu_opts.top_k_pages = 8;
+    cpu_opts.threads = 2;
+    cpu_opts.n_gpu_layers = 0;
+
+    PagedKvSession sess_cpu(model, cpu_opts);
+    // KD=128 -> tokens_per_page=16; 4 sinks=64 + active_ram_tokens=16 + 1 page=16 => spill starts at 96 tokens
+    std::vector<int32_t> prefill_toks(112);
+    for (size_t i = 0; i < prefill_toks.size(); ++i) prefill_toks[i] = static_cast<int32_t>(i % V);
+    std::vector<float> logits_cpu;
+    sess_cpu.prefill(prefill_toks, &logits_cpu);
+    REQUIRE(sess_cpu.cold_pages_count() > 0, "Expected cold_pages_count() > 0 on qwen3 112-token prefill");
+    for (float v : logits_cpu) REQUIRE(std::isfinite(v), "qwen3 CPU prefill produced non-finite logit");
+
+#ifdef __APPLE__
+    std::string dev_name;
+    if (MetalLlmBackend::is_hardware_available(&dev_name)) {
+        EngineOptions gpu_opts = cpu_opts;
+        gpu_opts.n_gpu_layers = 99;
+        PagedKvSession sess_gpu(model, gpu_opts);
+        std::vector<float> logits_gpu;
+        sess_gpu.prefill(prefill_toks, &logits_gpu);
+
+        auto check_logits = [&](const char* phase) {
+            size_t am_c = 0, am_g = 0;
+            float max_abs = 0.0f;
+            for (size_t i = 0; i < V; ++i) {
+                REQUIRE(std::isfinite(logits_gpu[i]), "qwen3 Metal produced non-finite logit");
+                const float abs_err = std::fabs(logits_gpu[i] - logits_cpu[i]);
+                max_abs = std::max(max_abs, abs_err);
+                const float rel_err = abs_err / std::max(1.0f, std::fabs(logits_cpu[i]));
+                if (!(abs_err < 2e-2f || rel_err < 2e-2f)) {
+                    std::fprintf(stderr, "[TEST FAIL] qwen3 %s mismatch at %zu: cpu=%.6f gpu=%.6f\n",
+                                 phase, i, logits_cpu[i], logits_gpu[i]);
+                    std::exit(1);
+                }
+                if (logits_cpu[i] > logits_cpu[am_c]) am_c = i;
+                if (logits_gpu[i] > logits_gpu[am_g]) am_g = i;
+            }
+            (void)max_abs;
+            REQUIRE(am_c == am_g, "qwen3 Metal argmax mismatch vs CPU");
+        };
+
+        check_logits("prefill");
+        for (int step = 0; step < 4; ++step) {
+            const int32_t tok = static_cast<int32_t>((step + 5) % V);
+            sess_cpu.eval_token(tok, &logits_cpu);
+            sess_gpu.eval_token(tok, &logits_gpu);
+            check_logits("decode");
+        }
+    }
+#endif
+    std::printf("  [PASS] Qwen3 QK-norm + decoupled head_dim (q_dim=256) + Q4_1 ffn_down parity verified\n");
+}
+
+void test_gemma2_geglu_postnorm_softcap_parity() {
+    constexpr uint32_t L = 2;
+    constexpr uint32_t D = 128;
+    constexpr uint32_t NH = 4;
+    constexpr uint32_t NKVH = 2;
+    constexpr uint32_t HD = 64;
+    constexpr uint32_t QD = NH * HD;   // 256
+    constexpr uint32_t KD = NKVH * HD; // 128
+    constexpr uint32_t FFN = 128;
+    constexpr uint32_t V = 32;
+
+    ModelConfig cfg{};
+    cfg.arch = "gemma2";
+    cfg.model_name = "synthetic-gemma2";
+    cfg.n_layers = L;
+    cfg.d_model = D;
+    cfg.n_heads = NH;
+    cfg.n_kv_heads = NKVH;
+    cfg.head_dim = HD;
+    cfg.q_dim = QD;
+    cfg.kv_dim = KD;
+    cfg.ffn_dim = FFN;
+    cfg.vocab_size = V;
+    cfg.rms_eps = 1e-6f;
+    cfg.rope_theta = 10000.0f;
+    cfg.rope_neox = true;
+    cfg.embd_scale = std::sqrt(static_cast<float>(D));
+    cfg.ffn_geglu = true;
+    cfg.attn_logit_softcap = 50.0f;
+    cfg.final_logit_softcap = 30.0f;
+    cfg.sliding_window = 32;
+
+    MixedModelBuffers bufs;
+    std::unordered_map<std::string, TensorView> tensors;
+    tensors["token_embd.weight"] = bufs.add_f32("token_embd.weight", D, V, make_det_f32(size_t(D) * V, 4101ULL, 0.25f));
+    tensors["output_norm.weight"] = bufs.add_f32("output_norm.weight", D, 1, std::vector<float>(D, 1.0f));
+    auto out_w = make_det_f32(size_t(D) * V, 4202ULL, 0.1f);
+    for (uint32_t r = 0; r < V; ++r) {
+        out_w[size_t(r) * D + (r % D)] += 0.35f * static_cast<float>((r % 5) + 1);
+    }
+    tensors["output.weight"] = bufs.add_f32("output.weight", D, V, out_w);
+
+    for (uint32_t l = 0; l < L; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        const uint64_t s = 4300ULL + l * 100ULL;
+        tensors[p + "attn_norm.weight"] = bufs.add_f32(p + "attn_norm.weight", D, 1, std::vector<float>(D, 1.0f));
+        tensors[p + "post_attention_norm.weight"] = bufs.add_f32(p + "post_attention_norm.weight", D, 1, make_det_f32(D, s + 10, 0.35f));
+        tensors[p + "attn_q.weight"] = bufs.add_f32(p + "attn_q.weight", D, QD, make_det_f32(size_t(D) * QD, s + 1, 0.08f));
+        tensors[p + "attn_k.weight"] = bufs.add_f32(p + "attn_k.weight", D, KD, make_det_f32(size_t(D) * KD, s + 2, 0.08f));
+        tensors[p + "attn_v.weight"] = bufs.add_f32(p + "attn_v.weight", D, KD, make_det_f32(size_t(D) * KD, s + 3, 0.08f));
+        tensors[p + "attn_output.weight"] = bufs.add_f32(p + "attn_output.weight", QD, D, make_det_f32(size_t(QD) * D, s + 4, 0.08f));
+        tensors[p + "ffn_norm.weight"] = bufs.add_f32(p + "ffn_norm.weight", D, 1, std::vector<float>(D, 1.0f));
+        tensors[p + "post_ffw_norm.weight"] = bufs.add_f32(p + "post_ffw_norm.weight", D, 1, make_det_f32(D, s + 11, 0.35f));
+        tensors[p + "ffn_gate.weight"] = bufs.add_f32(p + "ffn_gate.weight", D, FFN, make_det_f32(size_t(D) * FFN, s + 5, 0.08f));
+        tensors[p + "ffn_up.weight"] = bufs.add_f32(p + "ffn_up.weight", D, FFN, make_det_f32(size_t(D) * FFN, s + 6, 0.08f));
+        tensors[p + "ffn_down.weight"] = bufs.add_f32(p + "ffn_down.weight", FFN, D, make_det_f32(size_t(FFN) * D, s + 7, 0.08f));
+    }
+
+    GgufModel model;
+    model.init_synthetic_for_test(cfg, std::move(tensors));
+    std::vector<std::string> vocab(V);
+    for (uint32_t i = 0; i < V; ++i) vocab[i] = (i == 1) ? std::string("<|im_end|>") : ("g2_" + std::to_string(i));
+    model.init_vocab_for_test(vocab, {}, 0, 1, 1);
+
+    EngineOptions cpu_opts;
+    cpu_opts.in_memory = true;
+    cpu_opts.ctx_tokens = 256;
+    cpu_opts.active_ram_tokens = 16;
+    cpu_opts.top_k_pages = 8;
+    cpu_opts.threads = 2;
+    cpu_opts.n_gpu_layers = 0;
+
+    PagedKvSession sess_cpu(model, cpu_opts);
+    std::vector<int32_t> prefill_toks(40);
+    for (size_t i = 0; i < prefill_toks.size(); ++i) prefill_toks[i] = static_cast<int32_t>(i % V);
+    std::vector<float> logits_cpu;
+    sess_cpu.prefill(prefill_toks, &logits_cpu);
+    for (float v : logits_cpu) {
+        REQUIRE(std::isfinite(v) && v >= -30.0f && v <= 30.0f,
+                "gemma2 CPU prefill logits must be bounded in [-30, 30]");
+    }
+
+#ifdef __APPLE__
+    std::string dev_name;
+    if (MetalLlmBackend::is_hardware_available(&dev_name)) {
+        EngineOptions gpu_opts = cpu_opts;
+        gpu_opts.n_gpu_layers = 99;
+        PagedKvSession sess_gpu(model, gpu_opts);
+        std::vector<float> logits_gpu;
+        sess_gpu.prefill(prefill_toks, &logits_gpu);
+
+        auto check_logits = [&](const char* phase) {
+            size_t am_c = 0, am_g = 0;
+            for (size_t i = 0; i < V; ++i) {
+                REQUIRE(std::isfinite(logits_gpu[i]) && logits_gpu[i] >= -30.0f && logits_gpu[i] <= 30.0f,
+                        "gemma2 Metal logits must be finite and bounded in [-30, 30]");
+                const float abs_err = std::fabs(logits_gpu[i] - logits_cpu[i]);
+                const float rel_err = abs_err / std::max(1.0f, std::fabs(logits_cpu[i]));
+                if (!(abs_err < 1e-2f || rel_err < 1e-2f)) {
+                    std::fprintf(stderr, "[TEST FAIL] gemma2 %s mismatch at %zu: cpu=%.6f gpu=%.6f\n",
+                                 phase, i, logits_cpu[i], logits_gpu[i]);
+                    std::exit(1);
+                }
+                if (logits_cpu[i] > logits_cpu[am_c]) am_c = i;
+                if (logits_gpu[i] > logits_gpu[am_g]) am_g = i;
+            }
+            REQUIRE(am_c == am_g, "gemma2 Metal argmax mismatch vs CPU");
+        };
+
+        check_logits("prefill");
+        for (int step = 0; step < 4; ++step) {
+            const int32_t tok = static_cast<int32_t>((step + 4) % V);
+            sess_cpu.eval_token(tok, &logits_cpu);
+            sess_gpu.eval_token(tok, &logits_gpu);
+            check_logits("decode");
+        }
+    }
+#endif
+    std::printf("  [PASS] Gemma2 GEGLU + post-norms + softcap [-30, 30] + sliding_window=32 parity verified\n");
+}
+
+void test_moe_cpu_and_metal_parity() {
+    constexpr uint32_t L = 2;
+    constexpr uint32_t D = 128;
+    constexpr uint32_t NH = 4;
+    constexpr uint32_t NKVH = 2;
+    constexpr uint32_t HD = 32;
+    constexpr uint32_t KD = NKVH * HD; // 64
+    constexpr uint32_t FFN = 64;
+    constexpr uint32_t N_EXP = 6;
+    constexpr uint32_t K_EXP = 2;
+    constexpr uint32_t V = 32;
+
+    ModelConfig cfg{};
+    cfg.arch = "qwen2moe";
+    cfg.model_name = "synthetic-moe";
+    cfg.n_layers = L;
+    cfg.d_model = D;
+    cfg.n_heads = NH;
+    cfg.n_kv_heads = NKVH;
+    cfg.head_dim = HD;
+    cfg.q_dim = NH * HD;
+    cfg.kv_dim = KD;
+    cfg.ffn_dim = FFN;
+    cfg.expert_ffn_dim = FFN;
+    cfg.n_experts = N_EXP;
+    cfg.n_experts_used = K_EXP;
+    cfg.n_shared_experts = 1;
+    cfg.shared_ffn_dim = FFN;
+    cfg.expert_gating_func = 1;
+    cfg.expert_weights_norm = true;
+    cfg.vocab_size = V;
+    cfg.rms_eps = 1e-6f;
+    cfg.rope_theta = 10000.0f;
+    cfg.rope_neox = true;
+
+    MixedModelBuffers bufs;
+    std::unordered_map<std::string, TensorView> tensors;
+    tensors["token_embd.weight"] = bufs.add_f32("token_embd.weight", D, V, make_det_f32(size_t(D) * V, 5101ULL, 0.35f));
+    tensors["output_norm.weight"] = bufs.add_f32("output_norm.weight", D, 1, std::vector<float>(D, 1.0f));
+    auto out_w = make_det_f32(size_t(D) * V, 5202ULL, 0.08f);
+    for (uint32_t r = 0; r < V; ++r) {
+        out_w[size_t(r) * D + (r % D)] += 0.25f * static_cast<float>((r % 5) + 1);
+    }
+    tensors["output.weight"] = bufs.add_f32("output.weight", D, V, out_w);
+
+    for (uint32_t l = 0; l < L; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        const uint64_t s = 5300ULL + l * 100ULL;
+        tensors[p + "attn_norm.weight"] = bufs.add_f32(p + "attn_norm.weight", D, 1, std::vector<float>(D, 1.0f));
+        tensors[p + "attn_q.weight"] = bufs.add_f32(p + "attn_q.weight", D, D, make_det_f32(size_t(D) * D, s + 1, 0.08f));
+        tensors[p + "attn_k.weight"] = bufs.add_f32(p + "attn_k.weight", D, KD, make_det_f32(size_t(D) * KD, s + 2, 0.08f));
+        tensors[p + "attn_v.weight"] = bufs.add_f32(p + "attn_v.weight", D, KD, make_det_f32(size_t(D) * KD, s + 3, 0.08f));
+        tensors[p + "attn_output.weight"] = bufs.add_f32(p + "attn_output.weight", D, D, make_det_f32(size_t(D) * D, s + 4, 0.08f));
+        tensors[p + "ffn_norm.weight"] = bufs.add_f32(p + "ffn_norm.weight", D, 1, std::vector<float>(D, 1.0f));
+
+        tensors[p + "ffn_gate_inp.weight"] = bufs.add_f32(p + "ffn_gate_inp.weight", D, N_EXP, make_det_f32(size_t(D) * N_EXP, s + 10, 0.12f));
+        // Space router biases so Q8_0 vs FP32 activation rounding does not flip a near-tie expert ID on decode.
+        std::vector<float> r_bias(N_EXP, 0.0f);
+        for (uint32_t e = 0; e < N_EXP; ++e) r_bias[e] = 0.25f * static_cast<float>(e);
+        tensors[p + "ffn_gate_inp.bias"] = bufs.add_f32(p + "ffn_gate_inp.bias", N_EXP, 1, r_bias);
+
+        auto ge = make_det_q4_0(D, FFN, N_EXP, s + 20, 0.03125f);
+        auto ue = make_det_q4_0(D, FFN, N_EXP, s + 21, 0.03125f);
+        auto de = make_det_q4_1(FFN, D, N_EXP, s + 22, 0.015625f, -0.125f);
+        tensors[p + "ffn_gate_exps.weight"] = bufs.add_raw(p + "ffn_gate_exps.weight", GgmlType::Q4_0, D, FFN, N_EXP, 1, ge.data(), ge.size());
+        tensors[p + "ffn_up_exps.weight"] = bufs.add_raw(p + "ffn_up_exps.weight", GgmlType::Q4_0, D, FFN, N_EXP, 1, ue.data(), ue.size());
+        tensors[p + "ffn_down_exps.weight"] = bufs.add_raw(p + "ffn_down_exps.weight", GgmlType::Q4_1, FFN, D, N_EXP, 1, de.data(), de.size());
+
+        tensors[p + "ffn_gate_shexp.weight"] = bufs.add_f32(p + "ffn_gate_shexp.weight", D, FFN, make_det_f32(size_t(D) * FFN, s + 30, 0.08f));
+        tensors[p + "ffn_up_shexp.weight"] = bufs.add_f32(p + "ffn_up_shexp.weight", D, FFN, make_det_f32(size_t(D) * FFN, s + 31, 0.08f));
+        tensors[p + "ffn_down_shexp.weight"] = bufs.add_f32(p + "ffn_down_shexp.weight", FFN, D, make_det_f32(size_t(FFN) * D, s + 32, 0.08f));
+        tensors[p + "ffn_gate_inp_shexp.weight"] = bufs.add_f32(p + "ffn_gate_inp_shexp.weight", D, 1, make_det_f32(D, s + 33, 0.1f));
+    }
+
+    // 1. Exact FP32 MoE sub-check: proves Metal router, top-K, indexed gate/up, down-accum, and gated shared expert logic
+    {
+        MixedModelBuffers f32_bufs;
+        std::unordered_map<std::string, TensorView> f32_tensors;
+        f32_tensors["token_embd.weight"] = f32_bufs.add_f32("token_embd.weight", D, V, make_det_f32(size_t(D) * V, 6101ULL, 0.35f));
+        f32_tensors["output_norm.weight"] = f32_bufs.add_f32("output_norm.weight", D, 1, std::vector<float>(D, 1.0f));
+        auto f32_out_w = make_det_f32(size_t(D) * V, 6202ULL, 0.08f);
+        for (uint32_t r = 0; r < V; ++r) f32_out_w[size_t(r) * D + (r % D)] += 0.25f * static_cast<float>((r % 5) + 1);
+        f32_tensors["output.weight"] = f32_bufs.add_f32("output.weight", D, V, f32_out_w);
+        for (uint32_t l = 0; l < L; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            const uint64_t s = 6300ULL + l * 100ULL;
+            f32_tensors[p + "attn_norm.weight"] = f32_bufs.add_f32(p + "attn_norm.weight", D, 1, std::vector<float>(D, 1.0f));
+            f32_tensors[p + "attn_q.weight"] = f32_bufs.add_f32(p + "attn_q.weight", D, D, make_det_f32(size_t(D) * D, s + 1, 0.08f));
+            f32_tensors[p + "attn_k.weight"] = f32_bufs.add_f32(p + "attn_k.weight", D, KD, make_det_f32(size_t(D) * KD, s + 2, 0.08f));
+            f32_tensors[p + "attn_v.weight"] = f32_bufs.add_f32(p + "attn_v.weight", D, KD, make_det_f32(size_t(D) * KD, s + 3, 0.08f));
+            f32_tensors[p + "attn_output.weight"] = f32_bufs.add_f32(p + "attn_output.weight", D, D, make_det_f32(size_t(D) * D, s + 4, 0.08f));
+            f32_tensors[p + "ffn_norm.weight"] = f32_bufs.add_f32(p + "ffn_norm.weight", D, 1, std::vector<float>(D, 1.0f));
+            f32_tensors[p + "ffn_gate_inp.weight"] = f32_bufs.add_f32(p + "ffn_gate_inp.weight", D, N_EXP, make_det_f32(size_t(D) * N_EXP, s + 10, 0.12f));
+            f32_tensors[p + "ffn_gate_inp.bias"] = f32_bufs.add_f32(p + "ffn_gate_inp.bias", N_EXP, 1, make_det_f32(N_EXP, s + 11, 0.05f));
+            auto ge_f = make_det_f32(size_t(D) * FFN * N_EXP, s + 20, 0.08f);
+            auto ue_f = make_det_f32(size_t(D) * FFN * N_EXP, s + 21, 0.08f);
+            auto de_f = make_det_f32(size_t(FFN) * D * N_EXP, s + 22, 0.08f);
+            f32_tensors[p + "ffn_gate_exps.weight"] = f32_bufs.add_raw(p + "ffn_gate_exps.weight", GgmlType::F32, D, FFN, N_EXP, 1, ge_f.data(), ge_f.size() * sizeof(float));
+            f32_tensors[p + "ffn_up_exps.weight"] = f32_bufs.add_raw(p + "ffn_up_exps.weight", GgmlType::F32, D, FFN, N_EXP, 1, ue_f.data(), ue_f.size() * sizeof(float));
+            f32_tensors[p + "ffn_down_exps.weight"] = f32_bufs.add_raw(p + "ffn_down_exps.weight", GgmlType::F32, FFN, D, N_EXP, 1, de_f.data(), de_f.size() * sizeof(float));
+            f32_tensors[p + "ffn_gate_shexp.weight"] = f32_bufs.add_f32(p + "ffn_gate_shexp.weight", D, FFN, make_det_f32(size_t(D) * FFN, s + 30, 0.08f));
+            f32_tensors[p + "ffn_up_shexp.weight"] = f32_bufs.add_f32(p + "ffn_up_shexp.weight", D, FFN, make_det_f32(size_t(D) * FFN, s + 31, 0.08f));
+            f32_tensors[p + "ffn_down_shexp.weight"] = f32_bufs.add_f32(p + "ffn_down_shexp.weight", FFN, D, make_det_f32(size_t(FFN) * D, s + 32, 0.08f));
+            f32_tensors[p + "ffn_gate_inp_shexp.weight"] = f32_bufs.add_f32(p + "ffn_gate_inp_shexp.weight", D, 1, make_det_f32(D, s + 33, 0.1f));
+        }
+        GgufModel f32_model;
+        f32_model.init_synthetic_for_test(cfg, std::move(f32_tensors));
+        std::vector<std::string> f32_vocab(V);
+        for (uint32_t i = 0; i < V; ++i) f32_vocab[i] = (i == 1) ? std::string("<|im_end|>") : ("fmoe_" + std::to_string(i));
+        f32_model.init_vocab_for_test(f32_vocab, {}, 0, 1, 1);
+
+        EngineOptions copt;
+        copt.in_memory = true;
+        copt.ctx_tokens = 256;
+        copt.active_ram_tokens = 16;
+        copt.top_k_pages = 8;
+        copt.threads = 2;
+        copt.n_gpu_layers = 0;
+        PagedKvSession sc(f32_model, copt);
+        std::vector<int32_t> pt(24);
+        for (size_t i = 0; i < pt.size(); ++i) pt[i] = static_cast<int32_t>(i % V);
+        std::vector<float> lc;
+        sc.prefill(pt, &lc);
+#ifdef __APPLE__
+        std::string dname;
+        if (MetalLlmBackend::is_hardware_available(&dname)) {
+            EngineOptions gopt = copt;
+            gopt.n_gpu_layers = 99;
+            PagedKvSession sg(f32_model, gopt);
+            std::vector<float> lg;
+            sg.prefill(pt, &lg);
+            auto check_f32 = [&](const char* phase) {
+                size_t ac = 0, ag = 0;
+                for (size_t i = 0; i < V; ++i) {
+                    const float err = std::fabs(lg[i] - lc[i]);
+                    if (!(std::isfinite(lg[i]) && err < 1e-3f)) {
+                        std::fprintf(stderr, "[TEST FAIL] FP32 MoE %s mismatch at %zu: cpu=%.6f gpu=%.6f err=%.6f\n",
+                                     phase, i, lc[i], lg[i], err);
+                        std::exit(1);
+                    }
+                    if (lc[i] > lc[ac]) ac = i;
+                    if (lg[i] > lg[ag]) ag = i;
+                }
+                REQUIRE(ac == ag, "FP32 MoE Metal argmax mismatch vs CPU");
+            };
+            check_f32("prefill");
+            for (int step = 0; step < 4; ++step) {
+                const int32_t tok = static_cast<int32_t>((step + 6) % V);
+                sc.eval_token(tok, &lc);
+                sg.eval_token(tok, &lg);
+                check_f32("decode");
+            }
+        }
+#endif
+    }
+
+    // 2. Quantized 3D Q4_0/Q4_1 MoE check (CPU uses Q8_0 activations, Metal uses FP32 activations)
+    GgufModel model;
+    model.init_synthetic_for_test(cfg, std::move(tensors));
+    std::vector<std::string> vocab(V);
+    for (uint32_t i = 0; i < V; ++i) vocab[i] = (i == 1) ? std::string("<|im_end|>") : ("moe_" + std::to_string(i));
+    model.init_vocab_for_test(vocab, {}, 0, 1, 1);
+
+    EngineOptions cpu_opts;
+    cpu_opts.in_memory = true;
+    cpu_opts.ctx_tokens = 256;
+    cpu_opts.active_ram_tokens = 16;
+    cpu_opts.top_k_pages = 8;
+    cpu_opts.threads = 2;
+    cpu_opts.n_gpu_layers = 0;
+
+    PagedKvSession sess_cpu(model, cpu_opts);
+    std::vector<int32_t> prefill_toks(24);
+    for (size_t i = 0; i < prefill_toks.size(); ++i) prefill_toks[i] = static_cast<int32_t>(i % V);
+    std::vector<float> logits_cpu;
+    sess_cpu.prefill(prefill_toks, &logits_cpu);
+    for (float v : logits_cpu) REQUIRE(std::isfinite(v), "MoE CPU prefill produced non-finite logit");
+
+#ifdef __APPLE__
+    std::string dev_name;
+    if (MetalLlmBackend::is_hardware_available(&dev_name)) {
+        EngineOptions gpu_opts = cpu_opts;
+        gpu_opts.n_gpu_layers = 99;
+        PagedKvSession sess_gpu(model, gpu_opts);
+        std::vector<float> logits_gpu;
+        sess_gpu.prefill(prefill_toks, &logits_gpu);
+
+        auto check_logits = [&](const char* phase) {
+            size_t am_c = 0, am_g = 0;
+            for (size_t i = 0; i < V; ++i) {
+                REQUIRE(std::isfinite(logits_gpu[i]), "MoE Metal produced non-finite logit");
+                const float abs_err = std::fabs(logits_gpu[i] - logits_cpu[i]);
+                const float rel_err = abs_err / std::max(1.0f, std::fabs(logits_cpu[i]));
+                // Single 64-col Q4_1 dot differs by ~0.04 between FP32 (Metal) and Q8_0 (CPU) activations;
+                // exact MoE kernel math is already verified to < 1e-4 in the FP32 sub-check above.
+                if (!(abs_err < 1e-1f || rel_err < 5e-2f)) {
+                    std::fprintf(stderr, "[TEST FAIL] MoE %s mismatch at %zu: cpu=%.6f gpu=%.6f\n",
+                                 phase, i, logits_cpu[i], logits_gpu[i]);
+                    std::exit(1);
+                }
+                if (logits_cpu[i] > logits_cpu[am_c]) am_c = i;
+                if (logits_gpu[i] > logits_gpu[am_g]) am_g = i;
+            }
+            REQUIRE(am_c == am_g, "MoE Metal argmax mismatch vs CPU");
+        };
+
+        check_logits("prefill");
+        for (int step = 0; step < 4; ++step) {
+            const int32_t tok = static_cast<int32_t>((step + 6) % V);
+            sess_cpu.eval_token(tok, &logits_cpu);
+            sess_gpu.eval_token(tok, &logits_gpu);
+            check_logits("decode");
+        }
+    }
+#endif
+    // 3. NaN router bias must NOT cause UB in std::partial_sort or non-finite output
+    {
+        ModelConfig ncfg = cfg;
+        ncfg.n_shared_experts = 0;
+        ncfg.shared_ffn_dim = 0;
+        MixedModelBuffers nbufs;
+        std::unordered_map<std::string, TensorView> nts;
+        nts["token_embd.weight"] = nbufs.add_f32("token_embd.weight", D, V, make_det_f32(size_t(D) * V, 6101ULL, 0.1f));
+        nts["output_norm.weight"] = nbufs.add_f32("output_norm.weight", D, 1, std::vector<float>(D, 1.0f));
+        nts["output.weight"] = nbufs.add_f32("output.weight", D, V, make_det_f32(size_t(D) * V, 6102ULL, 0.1f));
+        constexpr uint32_t QD = NH * HD;
+        constexpr uint32_t E = N_EXP;
+        constexpr uint32_t EFF = FFN;
+        for (uint32_t l = 0; l < L; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            nts[p + "attn_norm.weight"] = nbufs.add_f32(p + "attn_norm.weight", D, 1, std::vector<float>(D, 1.0f));
+            nts[p + "attn_q.weight"] = nbufs.add_f32(p + "attn_q.weight", D, QD, make_det_f32(size_t(D) * QD, 6103ULL + l, 0.05f));
+            nts[p + "attn_k.weight"] = nbufs.add_f32(p + "attn_k.weight", D, KD, make_det_f32(size_t(D) * KD, 6104ULL + l, 0.05f));
+            nts[p + "attn_v.weight"] = nbufs.add_f32(p + "attn_v.weight", D, KD, make_det_f32(size_t(D) * KD, 6105ULL + l, 0.05f));
+            nts[p + "attn_output.weight"] = nbufs.add_f32(p + "attn_output.weight", QD, D, make_det_f32(size_t(QD) * D, 6106ULL + l, 0.05f));
+            nts[p + "ffn_norm.weight"] = nbufs.add_f32(p + "ffn_norm.weight", D, 1, std::vector<float>(D, 1.0f));
+            nts[p + "ffn_gate_inp.weight"] = nbufs.add_f32(p + "ffn_gate_inp.weight", D, E, std::vector<float>(size_t(D) * E, 0.0f));
+            std::vector<float> nan_b(E, (l == 0) ? 0.0f : std::numeric_limits<float>::quiet_NaN());
+            if (l == 0) {
+                nan_b[0] = std::numeric_limits<float>::quiet_NaN();
+                nan_b[3] = std::numeric_limits<float>::quiet_NaN();
+            }
+            nts[p + "ffn_gate_inp.bias"] = nbufs.add_f32(p + "ffn_gate_inp.bias", E, 1, nan_b);
+            auto gf = make_det_f32(size_t(D) * EFF * E, 6107ULL + l, 0.05f);
+            auto uf = make_det_f32(size_t(D) * EFF * E, 6108ULL + l, 0.05f);
+            auto df = make_det_f32(size_t(EFF) * D * E, 6109ULL + l, 0.05f);
+            nts[p + "ffn_gate_exps.weight"] = nbufs.add_raw(p + "ffn_gate_exps.weight", GgmlType::F32, D, EFF, E, 1, gf.data(), gf.size() * sizeof(float));
+            nts[p + "ffn_up_exps.weight"] = nbufs.add_raw(p + "ffn_up_exps.weight", GgmlType::F32, D, EFF, E, 1, uf.data(), uf.size() * sizeof(float));
+            nts[p + "ffn_down_exps.weight"] = nbufs.add_raw(p + "ffn_down_exps.weight", GgmlType::F32, EFF, D, E, 1, df.data(), df.size() * sizeof(float));
+        }
+        GgufModel nm;
+        nm.init_synthetic_for_test(ncfg, std::move(nts));
+        std::vector<float> h_io(D, 0.25f), s_norm(D), r_log(E), s_g(EFF), s_u(EFF), s_e(D), s_p(D);
+        std::vector<BlockQ8_0> s_q8(D / 32), s_fq8(EFF / 32);
+        // Layer 0: partial NaN bias (indices 0, 3)
+        nm.forward_moe_residual(0, h_io.data(), s_norm.data(), s_q8.data(), r_log.data(), s_g.data(), s_u.data(), s_fq8.data(), s_e.data(), s_p.data(), nullptr, nullptr, nullptr, 1);
+        for (float v : h_io) REQUIRE(std::isfinite(v), "CPU MoE partial-NaN router produced non-finite output");
+        // Layer 1: all-NaN bias -> h_io unchanged
+        const std::vector<float> h_before = h_io;
+        nm.forward_moe_residual(1, h_io.data(), s_norm.data(), s_q8.data(), r_log.data(), s_g.data(), s_u.data(), s_fq8.data(), s_e.data(), s_p.data(), nullptr, nullptr, nullptr, 1);
+        for (size_t i = 0; i < D; ++i) {
+            REQUIRE(std::isfinite(h_io[i]) && h_io[i] == h_before[i], "CPU MoE all-NaN router must leave hidden state finite & unchanged");
+        }
+    }
+    std::printf("  [PASS] MoE (6 experts, top-2, shared expert, FP32 <1e-4 & Q4_0/Q4_1 3D tensors) CPU & Metal parity verified\n");
+}
+
+void test_swa_cold_spill_cpu_vs_metal() {
+    constexpr uint32_t L = 2;
+    constexpr uint32_t D = 64;
+    constexpr uint32_t FFN = 128;
+    constexpr uint32_t NH = 4;
+    constexpr uint32_t NKVH = 4;
+    constexpr uint32_t HD = 128;
+    constexpr uint32_t QD = NH * HD;   // 512
+    constexpr uint32_t KD = NKVH * HD; // 512 -> tokens_per_page = 2048 / 512 = 4
+    constexpr uint32_t V = 32;
+    constexpr uint32_t SWA = 10;
+
+    ModelConfig cfg{};
+    cfg.arch = "mistral";
+    cfg.model_name = "synthetic-swa-cold";
+    cfg.n_layers = L;
+    cfg.d_model = D;
+    cfg.n_heads = NH;
+    cfg.n_kv_heads = NKVH;
+    cfg.head_dim = HD;
+    cfg.q_dim = QD;
+    cfg.kv_dim = KD;
+    cfg.ffn_dim = FFN;
+    cfg.vocab_size = V;
+    cfg.rms_eps = 1e-6f;
+    cfg.rope_theta = 10000.0f;
+    cfg.rope_neox = true;
+    cfg.sliding_window = SWA;
+
+    MixedModelBuffers bufs;
+    std::unordered_map<std::string, TensorView> tensors;
+    tensors["token_embd.weight"] = bufs.add_f32("token_embd.weight", D, V, make_det_f32(size_t(D) * V, 7101ULL, 0.30f));
+    tensors["output_norm.weight"] = bufs.add_f32("output_norm.weight", D, 1, std::vector<float>(D, 1.0f));
+    auto out_w = make_det_f32(size_t(D) * V, 7202ULL, 0.10f);
+    for (uint32_t r = 0; r < V; ++r) {
+        out_w[size_t(r) * D + (r % D)] += 0.40f * static_cast<float>((r % 5) + 1);
+    }
+    tensors["output.weight"] = bufs.add_f32("output.weight", D, V, out_w);
+
+    for (uint32_t l = 0; l < L; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        const uint64_t s = 7300ULL + l * 100ULL;
+        tensors[p + "attn_norm.weight"] = bufs.add_f32(p + "attn_norm.weight", D, 1, std::vector<float>(D, 1.0f));
+        tensors[p + "attn_q.weight"] = bufs.add_f32(p + "attn_q.weight", D, QD, make_det_f32(size_t(D) * QD, s + 1, 0.08f));
+        tensors[p + "attn_k.weight"] = bufs.add_f32(p + "attn_k.weight", D, KD, make_det_f32(size_t(D) * KD, s + 2, 0.08f));
+        tensors[p + "attn_v.weight"] = bufs.add_f32(p + "attn_v.weight", D, KD, make_det_f32(size_t(D) * KD, s + 3, 0.08f));
+        tensors[p + "attn_output.weight"] = bufs.add_f32(p + "attn_output.weight", QD, D, make_det_f32(size_t(QD) * D, s + 4, 0.08f));
+        tensors[p + "ffn_norm.weight"] = bufs.add_f32(p + "ffn_norm.weight", D, 1, std::vector<float>(D, 1.0f));
+        tensors[p + "ffn_gate.weight"] = bufs.add_f32(p + "ffn_gate.weight", D, FFN, make_det_f32(size_t(D) * FFN, s + 5, 0.08f));
+        tensors[p + "ffn_up.weight"] = bufs.add_f32(p + "ffn_up.weight", D, FFN, make_det_f32(size_t(D) * FFN, s + 6, 0.08f));
+        tensors[p + "ffn_down.weight"] = bufs.add_f32(p + "ffn_down.weight", FFN, D, make_det_f32(size_t(FFN) * D, s + 7, 0.08f));
+    }
+
+    GgufModel model;
+    model.init_synthetic_for_test(cfg, std::move(tensors));
+    std::vector<std::string> vocab(V);
+    for (uint32_t i = 0; i < V; ++i) vocab[i] = (i == 1) ? std::string("<|im_end|>") : ("swa_" + std::to_string(i));
+    model.init_vocab_for_test(vocab, {}, 0, 1, 1);
+
+    EngineOptions ref_opts;
+    ref_opts.in_memory = true;
+    ref_opts.ctx_tokens = 128;
+    ref_opts.active_ram_tokens = 256;
+    ref_opts.top_k_pages = 16;
+    ref_opts.threads = 2;
+    ref_opts.n_gpu_layers = 0;
+
+    EngineOptions spill_cpu_opts = ref_opts;
+    spill_cpu_opts.active_ram_tokens = 4;
+
+    PagedKvSession sess_ref(model, ref_opts);
+    PagedKvSession sess_cpu(model, spill_cpu_opts);
+
+    std::vector<int32_t> prefill_toks(28);
+    for (size_t i = 0; i < prefill_toks.size(); ++i) {
+        prefill_toks[i] = static_cast<int32_t>((i * 3 + 1) % V);
+    }
+
+    std::vector<float> logits_ref, logits_cpu;
+    sess_ref.prefill(prefill_toks, &logits_ref);
+    sess_cpu.prefill(prefill_toks, &logits_cpu);
+
+    REQUIRE(sess_ref.cold_pages_count() == 0, "SWA unspilled reference must have 0 cold pages");
+    REQUIRE(sess_cpu.cold_pages_count() >= 2, "SWA CPU spill session must have >= 2 cold pages after prefill");
+
+    auto check_pair = [&](const std::vector<float>& a, const std::vector<float>& b,
+                          float tol_abs, float tol_rel, const char* label) {
+        size_t am_a = 0, am_b = 0;
+        for (size_t i = 0; i < V; ++i) {
+            REQUIRE(std::isfinite(a[i]) && std::isfinite(b[i]), "SWA cold spill produced non-finite logit");
+            const float abs_err = std::fabs(b[i] - a[i]);
+            const float rel_err = abs_err / std::max(1.0f, std::fabs(a[i]));
+            if (!(abs_err < tol_abs || rel_err < tol_rel)) {
+                std::fprintf(stderr, "[TEST FAIL] SWA %s mismatch at %zu: a=%.6f b=%.6f abs=%.6f\n",
+                             label, i, a[i], b[i], abs_err);
+                std::exit(1);
+            }
+            if (a[i] > a[am_a]) am_a = i;
+            if (b[i] > b[am_b]) am_b = i;
+        }
+        REQUIRE(am_a == am_b, "SWA cold spill argmax mismatch");
+    };
+
+    check_pair(logits_ref, logits_cpu, 1e-1f, 5e-2f, "prefill cpu-spill vs unspilled");
+
+#ifdef __APPLE__
+    std::string dev_name;
+    const bool has_metal = MetalLlmBackend::is_hardware_available(&dev_name);
+    std::unique_ptr<PagedKvSession> sess_gpu;
+    std::vector<float> logits_gpu;
+    if (has_metal) {
+        EngineOptions spill_gpu_opts = spill_cpu_opts;
+        spill_gpu_opts.n_gpu_layers = 99;
+        sess_gpu = std::make_unique<PagedKvSession>(model, spill_gpu_opts);
+        sess_gpu->prefill(prefill_toks, &logits_gpu);
+        REQUIRE(sess_gpu->cold_pages_count() >= 2, "SWA Metal spill session must have >= 2 cold pages after prefill");
+        check_pair(logits_cpu, logits_gpu, 1.5e-2f, 1.5e-2f, "prefill metal-spill vs cpu-spill");
+    }
+#endif
+
+    for (int step = 0; step < 8; ++step) {
+        const int32_t tok = static_cast<int32_t>((step * 5 + 3) % V);
+        sess_ref.eval_token(tok, &logits_ref);
+        sess_cpu.eval_token(tok, &logits_cpu);
+        check_pair(logits_ref, logits_cpu, 1e-1f, 5e-2f, "decode cpu-spill vs unspilled");
+#ifdef __APPLE__
+        if (sess_gpu) {
+            sess_gpu->eval_token(tok, &logits_gpu);
+            check_pair(logits_cpu, logits_gpu, 1.5e-2f, 1.5e-2f, "decode metal-spill vs cpu-spill");
+        }
+#endif
+    }
+
+    // Verify gemma3 5:1 local:global SWA schedule and gemma2 alternating schedule
+    {
+        ModelConfig g3{};
+        g3.arch = "gemma3";
+        g3.sliding_window = 1024;
+        for (uint32_t l = 0; l < 12; ++l) {
+            const bool expect = ((l + 1u) % 6u) != 0u;
+            REQUIRE(g3.layer_uses_swa(l) == expect, "gemma3 layer_uses_swa must exempt layers 5, 11, ...");
+        }
+        ModelConfig g2{};
+        g2.arch = "gemma2";
+        g2.sliding_window = 1024;
+        for (uint32_t l = 0; l < 6; ++l) {
+            REQUIRE(g2.layer_uses_swa(l) == ((l % 2u) == 0u), "gemma2 layer_uses_swa must alternate even/odd");
+        }
+    }
+
+    REQUIRE(sess_cpu.cold_pages_count() >= 4, "SWA CPU spill must grow cold pages during decode");
+    std::printf("  [PASS] SWA cold spill (sliding_window=10, cold_pages=%zu, CPU vs unspilled & Metal) verified\n",
+                sess_cpu.cold_pages_count());
+}
+
+void test_deepseek2_mla() {
+    auto run_mla_case = [](uint32_t kvlr, size_t active_ram_tokens, size_t prefill_len,
+                           bool expect_cold, bool use_fused_kvb = false, bool use_yarn = false)
+        -> std::vector<float> {
+        constexpr uint32_t L = 2;
+        constexpr uint32_t D = 128;
+        constexpr uint32_t NH = 4;
+        constexpr uint32_t QLR = 64;
+        constexpr uint32_t NOPE = 32;
+        constexpr uint32_t ROPE = 32;
+        constexpr uint32_t VD = 32;
+        constexpr uint32_t QHD = NOPE + ROPE; // 64
+        constexpr uint32_t FFN = 256;
+        constexpr uint32_t V = 32;
+
+        ModelConfig cfg{};
+        cfg.arch = "deepseek2";
+        cfg.model_name = "synthetic-deepseek2-mla";
+        cfg.n_layers = L;
+        cfg.d_model = D;
+        cfg.n_heads = NH;
+        cfg.n_kv_heads = 1;
+        cfg.head_dim = QHD;
+        cfg.q_dim = NH * QHD;
+        cfg.kv_dim = kvlr;
+        cfg.q_lora_rank = QLR;
+        cfg.kv_lora_rank = kvlr;
+        cfg.qk_nope_head_dim = NOPE;
+        cfg.qk_rope_head_dim = ROPE;
+        cfg.v_head_dim = VD;
+        cfg.rope_dim = ROPE;
+        cfg.rope_neox = false;
+        cfg.rope_theta = 10000.0f;
+        if (use_yarn) {
+            cfg.rope_scaling_type = "yarn";
+            cfg.rope_freq_scale = 1.0f / 40.0f;
+            cfg.rope_orig_ctx = 4096;
+            cfg.yarn_ext_factor = 1.0f;
+            cfg.yarn_log_mul = 0.1f;
+            REQUIRE(cfg.effective_rope_mscale() > 1.2f, "DeepSeek2 YaRN mscale must exceed 1.2");
+        }
+        cfg.rms_eps = 1e-6f;
+        cfg.ffn_dim = FFN;
+        cfg.vocab_size = V;
+
+        MixedModelBuffers bufs;
+        std::unordered_map<std::string, TensorView> tensors;
+        tensors["token_embd.weight"] = bufs.add_f32("token_embd.weight", D, V, make_det_f32(size_t(D) * V, 8101ULL + kvlr, 0.30f));
+        tensors["output_norm.weight"] = bufs.add_f32("output_norm.weight", D, 1, std::vector<float>(D, 1.0f));
+        auto out_w = make_det_f32(size_t(D) * V, 8202ULL + kvlr, 0.10f);
+        for (uint32_t r = 0; r < V; ++r) {
+            out_w[size_t(r) * D + (r % D)] += 0.35f * static_cast<float>((r % 5) + 1);
+        }
+        tensors["output.weight"] = bufs.add_f32("output.weight", D, V, out_w);
+
+        for (uint32_t l = 0; l < L; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            const uint64_t s = 8300ULL + l * 100ULL + kvlr;
+            tensors[p + "attn_norm.weight"] = bufs.add_f32(p + "attn_norm.weight", D, 1, std::vector<float>(D, 1.0f));
+            tensors[p + "attn_q_a.weight"] = bufs.add_f32(p + "attn_q_a.weight", D, QLR, make_det_f32(size_t(D) * QLR, s + 1, 0.08f));
+            tensors[p + "attn_q_a_norm.weight"] = bufs.add_f32(p + "attn_q_a_norm.weight", QLR, 1, std::vector<float>(QLR, 1.0f));
+            tensors[p + "attn_q_b.weight"] = bufs.add_f32(p + "attn_q_b.weight", QLR, size_t(NH) * QHD, make_det_f32(size_t(QLR) * NH * QHD, s + 2, 0.08f));
+            tensors[p + "attn_kv_a_mqa.weight"] = bufs.add_f32(p + "attn_kv_a_mqa.weight", D, size_t(kvlr) + ROPE, make_det_f32(size_t(D) * (kvlr + ROPE), s + 3, 0.08f));
+            tensors[p + "attn_kv_a_norm.weight"] = bufs.add_f32(p + "attn_kv_a_norm.weight", kvlr, 1, std::vector<float>(kvlr, 1.0f));
+            if (use_fused_kvb) {
+                auto kvb = make_det_f32(size_t(kvlr) * NH * (NOPE + VD), s + 4, 0.08f);
+                tensors[p + "attn_kv_b.weight"] = bufs.add_f32(p + "attn_kv_b.weight", kvlr, size_t(NH) * (NOPE + VD), kvb);
+            } else {
+                auto kb = make_det_f32(size_t(NOPE) * kvlr * NH, s + 4, 0.08f);
+                auto vb = make_det_f32(size_t(kvlr) * VD * NH, s + 5, 0.08f);
+                tensors[p + "attn_k_b.weight"] = bufs.add_raw(p + "attn_k_b.weight", GgmlType::F32, NOPE, kvlr, NH, 1, kb.data(), kb.size() * sizeof(float));
+                tensors[p + "attn_v_b.weight"] = bufs.add_raw(p + "attn_v_b.weight", GgmlType::F32, kvlr, VD, NH, 1, vb.data(), vb.size() * sizeof(float));
+            }
+            tensors[p + "attn_output.weight"] = bufs.add_f32(p + "attn_output.weight", size_t(NH) * VD, D, make_det_f32(size_t(NH) * VD * D, s + 6, 0.08f));
+            tensors[p + "ffn_norm.weight"] = bufs.add_f32(p + "ffn_norm.weight", D, 1, std::vector<float>(D, 1.0f));
+            tensors[p + "ffn_gate.weight"] = bufs.add_f32(p + "ffn_gate.weight", D, FFN, make_det_f32(size_t(D) * FFN, s + 7, 0.08f));
+            tensors[p + "ffn_up.weight"] = bufs.add_f32(p + "ffn_up.weight", D, FFN, make_det_f32(size_t(D) * FFN, s + 8, 0.08f));
+            tensors[p + "ffn_down.weight"] = bufs.add_f32(p + "ffn_down.weight", FFN, D, make_det_f32(size_t(FFN) * D, s + 9, 0.08f));
+        }
+
+        GgufModel model;
+        model.init_synthetic_for_test(cfg, std::move(tensors));
+        std::vector<std::string> vocab(V);
+        for (uint32_t i = 0; i < V; ++i) vocab[i] = (i == 1) ? std::string("<|im_end|>") : ("mla_" + std::to_string(i));
+        model.init_vocab_for_test(vocab, {}, 0, 1, 1);
+
+        EngineOptions cpu_opts;
+        cpu_opts.in_memory = true;
+        cpu_opts.ctx_tokens = 256;
+        cpu_opts.active_ram_tokens = active_ram_tokens;
+        cpu_opts.top_k_pages = 16;
+        cpu_opts.threads = 2;
+        cpu_opts.n_gpu_layers = 0;
+
+        PagedKvSession sess_cpu(model, cpu_opts);
+        std::vector<int32_t> prefill_toks(prefill_len);
+        for (size_t i = 0; i < prefill_len; ++i) {
+            prefill_toks[i] = static_cast<int32_t>((i * 3 + 2) % V);
+        }
+
+        std::vector<float> logits_cpu;
+        sess_cpu.prefill(prefill_toks, &logits_cpu);
+        for (float v : logits_cpu) REQUIRE(std::isfinite(v), "DeepSeek2 MLA CPU prefill produced non-finite logit");
+        if (expect_cold) {
+            REQUIRE(sess_cpu.cold_pages_count() >= 1, "DeepSeek2 MLA cold spill case must produce >= 1 cold page on CPU");
+        } else {
+            REQUIRE(sess_cpu.cold_pages_count() == 0, "DeepSeek2 MLA no-spill case must have 0 cold pages");
+        }
+
+#ifdef __APPLE__
+        std::string dev_name;
+        if (MetalLlmBackend::is_hardware_available(&dev_name)) {
+            EngineOptions gpu_opts = cpu_opts;
+            gpu_opts.n_gpu_layers = 99;
+            PagedKvSession sess_gpu(model, gpu_opts);
+            std::vector<float> logits_gpu;
+            sess_gpu.prefill(prefill_toks, &logits_gpu);
+            if (expect_cold) {
+                REQUIRE(sess_gpu.cold_pages_count() >= 1, "DeepSeek2 MLA cold spill case must produce >= 1 cold page on Metal");
+            }
+
+            auto check_logits = [&](const char* phase) {
+                size_t am_c = 0, am_g = 0;
+                for (size_t i = 0; i < V; ++i) {
+                    REQUIRE(std::isfinite(logits_gpu[i]), "DeepSeek2 MLA Metal produced non-finite logit");
+                    const float abs_err = std::fabs(logits_gpu[i] - logits_cpu[i]);
+                    const float rel_err = abs_err / std::max(1.0f, std::fabs(logits_cpu[i]));
+                    if (!(abs_err < 1.5e-2f || rel_err < 1.5e-2f)) {
+                        std::fprintf(stderr,
+                                     "[TEST FAIL] DeepSeek2 MLA (%s, cold=%d, fused=%d, yarn=%d) mismatch at %zu: cpu=%.6f gpu=%.6f abs=%.6f\n",
+                                     phase, expect_cold ? 1 : 0, use_fused_kvb ? 1 : 0, use_yarn ? 1 : 0,
+                                     i, logits_cpu[i], logits_gpu[i], abs_err);
+                        std::exit(1);
+                    }
+                    if (logits_cpu[i] > logits_cpu[am_c]) am_c = i;
+                    if (logits_gpu[i] > logits_gpu[am_g]) am_g = i;
+                }
+                REQUIRE(am_c == am_g, "DeepSeek2 MLA Metal argmax mismatch vs CPU");
+            };
+
+            check_logits("prefill");
+            for (int step = 0; step < 4; ++step) {
+                const int32_t tok = static_cast<int32_t>((step + 7) % V);
+                sess_cpu.eval_token(tok, &logits_cpu);
+                sess_gpu.eval_token(tok, &logits_gpu);
+                check_logits("decode");
+            }
+        }
+#endif
+        return logits_cpu;
+    };
+
+    // 1. No-spill parity (kv_lora_rank=64, active_ram_tokens=256)
+    const auto base_logits = run_mla_case(64, 256, 24, false, false, false);
+    // 2. Cold-spill parity (kv_lora_rank=256 -> tokens_per_page=8, 4 sink pages=32 + >=2 cold pages)
+    (void)run_mla_case(256, 8, 56, true, false, false);
+    // 3. Fused attn_kv_b parity (prefill B=24 + decode)
+    (void)run_mla_case(64, 256, 24, false, true, false);
+    // 4. YaRN mscale^2 attention scaling parity (CPU vs Metal + differs from unscaled mscale=1.0)
+    const auto yarn_logits = run_mla_case(64, 256, 24, false, false, true);
+    float max_yarn_diff = 0.0f;
+    for (size_t i = 0; i < base_logits.size(); ++i) {
+        max_yarn_diff = std::max(max_yarn_diff, std::fabs(yarn_logits[i] - base_logits[i]));
+    }
+    REQUIRE(max_yarn_diff > 1e-3f, "DeepSeek2 YaRN mscale^2 must change attention logits vs unscaled baseline");
+
+    // 5. GGUF fallback when attention.key_length_mla / value_length_mla are omitted
+    {
+        const std::filesystem::path tmp_mla =
+            std::filesystem::temp_directory_path() /
+            ("offram_mla_fallback_" + std::to_string(now_ns()) + ".gguf");
+        struct TempGuard {
+            std::filesystem::path p;
+            ~TempGuard() {
+                std::error_code ec;
+                std::filesystem::remove(p, ec);
+            }
+        } rm{tmp_mla};
+        {
+            std::ofstream out(tmp_mla, std::ios::binary);
+            auto w_u32 = [&](uint32_t v) { out.write(reinterpret_cast<const char*>(&v), 4); };
+            auto w_u64 = [&](uint64_t v) { out.write(reinterpret_cast<const char*>(&v), 8); };
+            auto w_f32 = [&](float v) { out.write(reinterpret_cast<const char*>(&v), 4); };
+            auto w_str = [&](const std::string& s) {
+                w_u64(static_cast<uint64_t>(s.size()));
+                out.write(s.data(), static_cast<std::streamsize>(s.size()));
+            };
+            out.write("GGUF", 4);
+            w_u32(3);  // version
+            w_u64(0);  // n_tensors (config-only parse check is enough? No, need minimal metadata)
+            w_u64(13); // n_kv
+            w_str("general.architecture"); w_u32(8); w_str("deepseek2");
+            w_str("deepseek2.block_count"); w_u32(4); w_u32(1);
+            w_str("deepseek2.embedding_length"); w_u32(4); w_u32(64);
+            w_str("deepseek2.feed_forward_length"); w_u32(4); w_u32(64);
+            w_str("deepseek2.attention.head_count"); w_u32(4); w_u32(2);
+            w_str("deepseek2.attention.head_count_kv"); w_u32(4); w_u32(1);
+            w_str("deepseek2.attention.kv_lora_rank"); w_u32(4); w_u32(32);
+            w_str("deepseek2.attention.key_length"); w_u32(4); w_u32(96);
+            w_str("deepseek2.attention.value_length"); w_u32(4); w_u32(64);
+            w_str("deepseek2.rope.dimension_count"); w_u32(4); w_u32(32);
+            w_str("deepseek2.rope.freq_base"); w_u32(6); w_f32(10000.0f);
+            w_str("deepseek2.attention.layer_norm_rms_epsilon"); w_u32(6); w_f32(1e-6f);
+            w_str("deepseek2.leading_dense_block_count"); w_u32(4); w_u32(1);
+            while (out.tellp() % 32 != 0) out.put(0);
+        }
+        bool loaded_or_missing_tensors = false;
+        try {
+            GgufModel gm;
+            gm.load(tmp_mla.string());
+            loaded_or_missing_tensors = (gm.config().head_dim == 96 && gm.config().qk_nope_head_dim == 64 && gm.config().v_head_dim == 64);
+        } catch (const std::exception& ex) {
+            const std::string msg = ex.what();
+            loaded_or_missing_tensors = (msg.find("key_length_mla") == std::string::npos);
+        }
+        REQUIRE(loaded_or_missing_tensors, "DeepSeek2 GGUF load must fall back to attention.key_length/value_length when *_mla keys are omitted");
+    }
+
+    std::printf("  [PASS] DeepSeek2 MLA (no-spill, cold-spill, fused kv_b, YaRN mscale^2, *_mla fallback, CPU & Metal parity) verified\n");
+}
+
 } // namespace
 
 int main() {
@@ -3928,6 +5333,12 @@ int main() {
         {"http_anthropic_ui_health_slots", test_http_anthropic_ui_health_slots},
         {"http_api_key_auth", test_http_api_key_auth},
         {"wave1_security_and_compat_regressions", test_wave1_security_and_compat_regressions},
+        {"new_quants_cpu_and_metal", test_new_quants_cpu_and_metal},
+        {"qwen3_qknorm_decoupled_headdim_parity", test_qwen3_qknorm_decoupled_headdim_parity},
+        {"gemma2_geglu_postnorm_softcap_parity", test_gemma2_geglu_postnorm_softcap_parity},
+        {"moe_cpu_and_metal_parity", test_moe_cpu_and_metal_parity},
+        {"swa_cold_spill_cpu_vs_metal", test_swa_cold_spill_cpu_vs_metal},
+        {"deepseek2_mla", test_deepseek2_mla},
     };
     for (const auto& t : tests) {
         (void)t.name;

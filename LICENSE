@@ -659,3 +659,21 @@ specific requirements.
 if any, to sign a "copyright disclaimer" for the program, if necessary.
 For more information on this, and how to apply and follow the GNU AGPL, see
 <https://www.gnu.org/licenses/>.
+
+------------------------------------------------------------------------
+
+                          DUAL LICENSING NOTICE
+
+  Copyright (C) 2026 OffRAM Contributors.
+
+  OffRAM Community is licensed under the GNU Affero General Public
+  License, version 3 only (AGPL-3.0-only), reproduced above.
+
+  The copyright holders also offer OffRAM under a separate commercial
+  license (OffRAM Pro) for use cases that cannot meet the AGPL-3.0
+  obligations, for example closed-source distribution or hosted
+  services without source disclosure. Commercial terms:
+  https://offram.io
+
+  Contributions are accepted under the Contributor License Agreement
+  in CLA.md, which keeps dual licensing possible.

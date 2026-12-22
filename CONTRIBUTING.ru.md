@@ -28,8 +28,15 @@ ctest --test-dir build-cmake -C Release --output-on-failure
 
 На Linux дополнительно прогоняются AddressSanitizer + UndefinedBehaviorSanitizer (`ASan + UBSan`).
 
-## Лицензия
+## Лицензия и CLA
 
 Copyright (C) 2026 OffRAM Contributors.
 
-Отправляя вклад в этот репозиторий, вы соглашаетесь лицензировать его под **AGPL-3.0-only**. См. [LICENSE](LICENSE).
+OffRAM Community распространяется под **AGPL-3.0-only** (см. [LICENSE](LICENSE)). Проект использует двойное лицензирование: те же правообладатели продают коммерческую лицензию (**OffRAM Pro**, [offram.io](https://offram.io)).
+
+Чтобы это оставалось возможным, каждый контрибьютор принимает **[Contributor License Agreement](CLA.md)** (текст на английском):
+
+- добавьте в первый pull request строку `I have read the OffRAM CLA (CLA.md) and agree to its terms.`;
+- подписывайте каждый коммит (`git commit -s`).
+
+Pull request без строки CLA не может быть принят.

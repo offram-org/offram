@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 220" width="960" height="220" role="img" aria-label="OffRAM 2-layer lookahead NVMe KV-cache architecture">
+  <rect width="960" height="220" rx="12" fill="#FFFFFF" stroke="#E2E0D8" stroke-width="1"/>
+  <defs>
+    <marker id="arr-l" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 8 5 L 0 9 z" fill="#CC2F00"/>
+    </marker>
+    <marker id="arr-lm" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 8 5 L 0 9 z" fill="#5A5F69"/>
+    </marker>
+  </defs>
+
+  <g font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">
+    <rect x="28" y="42" width="190" height="136" rx="8" fill="#F7F6F2" stroke="#E2E0D8"/>
+    <text x="44" y="68" font-size="11" fill="#CC2F00" font-weight="700">1. NVME SSD</text>
+    <text x="44" y="92" font-size="13" fill="#111318" font-weight="600">Cold .offram</text>
+    <text x="44" y="116" font-size="11" fill="#5A5F69">4 KiB INT8 pages</text>
+    <text x="44" y="134" font-size="11" fill="#5A5F69">2048 B Keys</text>
+    <text x="44" y="152" font-size="11" fill="#5A5F69">2048 B Values</text>
+
+    <rect x="266" y="42" width="190" height="136" rx="8" fill="#F7F6F2" stroke="#E2E0D8"/>
+    <text x="282" y="68" font-size="11" fill="#CC2F00" font-weight="700">2. DIRECT DMA</text>
+    <text x="282" y="92" font-size="13" fill="#111318" font-weight="600">Bypass OS Cache</text>
+    <text x="282" y="116" font-size="11" fill="#5A5F69">Linux: io_uring</text>
+    <text x="282" y="134" font-size="11" fill="#5A5F69">macOS: F_NOCACHE</text>
+    <text x="282" y="152" font-size="11" fill="#5A5F69">Win: IoRing</text>
+
+    <rect x="504" y="42" width="190" height="136" rx="8" fill="#F7F6F2" stroke="#E2E0D8"/>
+    <text x="520" y="68" font-size="11" fill="#CC2F00" font-weight="700">3. SYSTEM RAM</text>
+    <text x="520" y="92" font-size="13" fill="#111318" font-weight="600">Minimal Footprint</text>
+    <text x="520" y="116" font-size="11" fill="#5A5F69">Min-Max index</text>
+    <text x="520" y="134" font-size="11" fill="#5A5F69">Hot Sink + LRU</text>
+    <text x="520" y="152" font-size="11" fill="#5A5F69">3-slot ring buf</text>
+
+    <rect x="742" y="42" width="190" height="136" rx="8" fill="#F7F6F2" stroke="#CC2F00"/>
+    <text x="758" y="68" font-size="11" fill="#CC2F00" font-weight="700">4. COMPUTE</text>
+    <text x="758" y="92" font-size="13" fill="#111318" font-weight="600">Layer L + L+2</text>
+    <text x="758" y="116" font-size="11" fill="#5A5F69">Metal / AVX2 / NEON</text>
+    <text x="758" y="134" font-size="11" fill="#5A5F69">Attention + FFN</text>
+    <text x="758" y="152" font-size="11" fill="#5A5F69">Lookahead top-K</text>
+
+    <line x1="218" y1="110" x2="262" y2="110" stroke="#CC2F00" stroke-width="2" marker-end="url(#arr-l)"/>
+    <line x1="456" y1="110" x2="500" y2="110" stroke="#CC2F00" stroke-width="2" marker-end="url(#arr-l)"/>
+    <line x1="694" y1="110" x2="738" y2="110" stroke="#CC2F00" stroke-width="2" marker-end="url(#arr-l)"/>
+
+    <path d="M 837 178 L 837 198 L 361 198 L 361 182" fill="none" stroke="#5A5F69" stroke-width="1.5" stroke-dasharray="5 4" marker-end="url(#arr-lm)"/>
+    <text x="515" y="193" font-size="10.5" fill="#5A5F69">prefetch top-K pages for layer L+2 while L computes</text>
+  </g>
+</svg>

@@ -36,15 +36,43 @@ struct KvPageLayout {
     uint32_t kv_dim = 0;
     uint32_t tokens_per_page = 0;
     uint32_t group_size = 0;
+    bool is_mla = false;
+    uint32_t mla_kv_lora_rank = 0;
+    uint32_t mla_rope_dim = 0;
 
     static KvPageLayout from_config(const ModelConfig& cfg) {
         KvPageLayout l{};
+        if (cfg.is_mla()) {
+            l.is_mla = true;
+            l.n_heads = cfg.n_heads;
+            l.n_kv_heads = 1;
+            l.mla_kv_lora_rank = cfg.kv_lora_rank;
+            l.mla_rope_dim = cfg.qk_rope_head_dim;
+            const uint32_t max_d = std::max(l.mla_kv_lora_rank, l.mla_rope_dim);
+            if (l.mla_kv_lora_rank == 0 || l.mla_rope_dim == 0 || max_d > 2048) {
+                throw std::invalid_argument("MLA kv_lora_rank and qk_rope_head_dim must be in [1, 2048]");
+            }
+            if ((l.mla_kv_lora_rank % 32) != 0 || (l.mla_rope_dim % 32) != 0) {
+                throw std::invalid_argument("MLA kv_lora_rank and qk_rope_head_dim must be multiples of 32");
+            }
+            if (l.n_heads == 0) {
+                throw std::invalid_argument("n_heads must be > 0");
+            }
+            // In MLA, k_data holds compressed latent c_kv (dim=mla_kv_lora_rank) and
+            // v_data holds decoupled RoPE key k_pe (dim=mla_rope_dim).
+            // head_dim = max_d ensures kv_dim/hot_k/hot_v stride is uniform across pack/unpack.
+            l.head_dim = max_d;
+            l.kv_dim = max_d;
+            l.tokens_per_page = 2048 / max_d;
+            l.group_size = l.n_heads;
+            return l;
+        }
         l.n_heads = cfg.n_heads;
         l.n_kv_heads = cfg.n_kv_heads;
         l.head_dim = cfg.head_dim;
         l.kv_dim = cfg.n_kv_heads * cfg.head_dim;
-        if (l.kv_dim == 0 || l.kv_dim > 2048 || (2048 % l.kv_dim) != 0) {
-            throw std::invalid_argument("kv_dim (n_kv_heads * head_dim) must divide 2048 to pack 4 KiB pages cleanly");
+        if (l.kv_dim == 0 || l.kv_dim > 2048) {
+            throw std::invalid_argument("kv_dim (n_kv_heads * head_dim) must be in [1, 2048] to pack 4 KiB pages");
         }
         if ((l.head_dim % 32) != 0) {
             throw std::invalid_argument("head_dim must be a multiple of 32 for SIMD kernels");
@@ -81,6 +109,7 @@ struct LayerPageIndex {
 
     std::vector<float> scale_k;   // [n_pages * n_kv_heads]
     std::vector<float> scale_v;   // [n_pages * n_kv_heads]
+    std::vector<uint32_t> page_start_pos; // [n_pages] starting token position of each cold page
     std::vector<int8_t> k_minmax; // [n_pages * n_kv_heads * (2 * head_dim)] -> [min(HD), max(HD)] adjacent!
     std::vector<int8_t> k_mean;   // [n_pages * kv_dim] (optional, used only when comparing centroid baseline)
 
@@ -91,6 +120,7 @@ struct LayerPageIndex {
         kv_dim = lay.kv_dim;
         scale_k.resize(pages * n_kv_heads);
         scale_v.resize(pages * n_kv_heads);
+        page_start_pos.resize(pages, 0);
         k_minmax.resize(pages * kv_dim * 2);
         if (with_mean) k_mean.resize(pages * kv_dim);
     }
@@ -128,6 +158,14 @@ inline int32_t kv_hsum256_epi32(__m256i v) {
     sum128 = _mm_add_epi32(sum128, _mm_shuffle_epi32(sum128, _MM_SHUFFLE(2, 3, 0, 1)));
     return _mm_cvtsi128_si32(sum128);
 }
+
+inline __m256 kv_fmadd256_ps(__m256 a, __m256 b, __m256 c) {
+#if defined(__FMA__)
+    return _mm256_fmadd_ps(a, b, c);
+#else
+    return _mm256_add_ps(_mm256_mul_ps(a, b), c);
+#endif
+}
 #endif
 
 inline float dot_f32_simd(const float* a, const float* b, uint32_t dim) {
@@ -136,8 +174,8 @@ inline float dot_f32_simd(const float* a, const float* b, uint32_t dim) {
     __m256 s1 = _mm256_setzero_ps();
     uint32_t d = 0;
     for (; d + 16 <= dim; d += 16) {
-        s0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + d), _mm256_loadu_ps(b + d), s0);
-        s1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + d + 8), _mm256_loadu_ps(b + d + 8), s1);
+        s0 = kv_fmadd256_ps(_mm256_loadu_ps(a + d), _mm256_loadu_ps(b + d), s0);
+        s1 = kv_fmadd256_ps(_mm256_loadu_ps(a + d + 8), _mm256_loadu_ps(b + d + 8), s1);
     }
     float s = kv_hsum256_ps(_mm256_add_ps(s0, s1));
     for (; d < dim; ++d) s += a[d] * b[d];
@@ -169,8 +207,8 @@ inline float dot_f32_i8_simd(const float* q, const int8_t* k, uint32_t dim) {
         __m128i ki = _mm_loadu_si128(reinterpret_cast<const __m128i*>(k + d));
         __m256 kf0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(ki));
         __m256 kf1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(ki, 8)));
-        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(q + d), kf0, acc0);
-        acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(q + d + 8), kf1, acc1);
+        acc0 = kv_fmadd256_ps(_mm256_loadu_ps(q + d), kf0, acc0);
+        acc1 = kv_fmadd256_ps(_mm256_loadu_ps(q + d + 8), kf1, acc1);
     }
     float s = kv_hsum256_ps(_mm256_add_ps(acc0, acc1));
     for (; d < dim; ++d) s += q[d] * static_cast<float>(k[d]);
@@ -208,8 +246,8 @@ inline void accum_weighted_i8_simd(float* out, float w_scaled, const int8_t* v, 
         __m128i vi = _mm_loadu_si128(reinterpret_cast<const __m128i*>(v + d));
         __m256 vf0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(vi));
         __m256 vf1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(vi, 8)));
-        _mm256_storeu_ps(out + d, _mm256_fmadd_ps(vw, vf0, _mm256_loadu_ps(out + d)));
-        _mm256_storeu_ps(out + d + 8, _mm256_fmadd_ps(vw, vf1, _mm256_loadu_ps(out + d + 8)));
+        _mm256_storeu_ps(out + d, kv_fmadd256_ps(vw, vf0, _mm256_loadu_ps(out + d)));
+        _mm256_storeu_ps(out + d + 8, kv_fmadd256_ps(vw, vf1, _mm256_loadu_ps(out + d + 8)));
     }
     for (; d < dim; ++d) out[d] += w_scaled * static_cast<float>(v[d]);
 #elif defined(__ARM_NEON)
@@ -404,6 +442,11 @@ inline void pack_tokens_to_4k_page(const KvPageLayout& lay,
             if (dst_mean) dst_mean[d] = static_cast<int8_t>(sum_q / static_cast<int>(T));
         }
     }
+    const size_t used_bytes = static_cast<size_t>(T) * KD;
+    if (used_bytes < sizeof(pg.k_data)) {
+        std::memset(pg.k_data + used_bytes, 0, sizeof(pg.k_data) - used_bytes);
+        std::memset(pg.v_data + used_bytes, 0, sizeof(pg.v_data) - used_bytes);
+    }
 }
 
 // Preallocated zero-malloc workspace for GQA Page-Outer Lookahead Prediction:
@@ -472,6 +515,9 @@ struct PredictorWorkspace {
         GgufModel::rms_norm(h_cur, *tlw.attn_norm, cfg.rms_eps, cfg.d_model, h_norm.data());
         GgufModel::quantize_q8_0(h_norm.data(), cfg.d_model, h_q8.data());
         GgufModel::matvec(*tlw.wq, tlw.bq, h_norm.data(), h_q8.data(), q_proj.data(), threads);
+        if (tlw.attn_q_norm) {
+            GgufModel::apply_qk_norm(q_proj.data(), tlw.attn_q_norm, cfg.rms_eps, cfg.n_heads, cfg.head_dim);
+        }
         GgufModel::apply_rope_cached(q_proj.data(), cfg.n_heads, cfg.head_dim, rope_cache);
 
         select_from_query(lay, q_proj.data(), idx, cold_begin, cold_end, k_budget, threads,

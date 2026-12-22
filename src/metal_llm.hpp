@@ -71,7 +71,8 @@ public:
                     size_t n_cold_fetched,
                     std::vector<float>& layer_hot_k,
                     std::vector<float>& layer_hot_v,
-                    size_t hot_head_tok);
+                    size_t hot_head_tok,
+                    const uint32_t* cold_page_pos = nullptr);
 
     void eval_batch_prefill(uint32_t start_pos,
                             size_t B,
@@ -93,7 +94,8 @@ public:
                           const uint32_t* row_cold_mask,
                           std::vector<float>& layer_hot_k,
                           std::vector<float>& layer_hot_v,
-                          size_t hot_head_tok);
+                          size_t hot_head_tok,
+                          const uint32_t* cold_page_pos = nullptr);
 
     void eval_layer_async(uint32_t layer_idx,
                           uint32_t pos,
@@ -104,7 +106,8 @@ public:
                           size_t n_cold_fetched,
                           std::vector<float>& layer_hot_k,
                           std::vector<float>& layer_hot_v,
-                          size_t hot_head_tok);
+                          size_t hot_head_tok,
+                          const uint32_t* cold_page_pos = nullptr);
     void eval_layer_wait(float* h_out_opt);
 
     void eval_lm_head(const float* h_in, float* logits_out);
@@ -152,7 +155,7 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-#ifndef __APPLE__
+#if !defined(__APPLE__) || defined(OFFRAM_NO_METAL)
 
 struct MetalLlmBackend::Impl {};
 
@@ -168,13 +171,23 @@ inline bool MetalLlmBackend::supports_tensor_type(GgmlType t) {
         case 0:
         case 1:
         case 2:
+        case 3:
+        case 6:
+        case 7:
         case 8:
+        case 10:
         case 11:
         case 12:
         case 13:
         case 14:
+        case 16:
+        case 17:
+        case 18:
         case 20:
+        case 21:
         case 23:
+        case 30:
+        case 39:
             return true;
         default:
             return false;
@@ -207,14 +220,16 @@ inline void MetalLlmBackend::unregister_cold_slots() {}
 inline void MetalLlmBackend::eval_decode_no_cold(uint32_t, float*, std::vector<std::vector<float>>&,
                                                  std::vector<std::vector<float>>&, size_t, float*) {}
 inline void MetalLlmBackend::eval_layer(uint32_t, uint32_t, float*, const KvPage4K*, const float*,
-                                        const float*, size_t, std::vector<float>&, std::vector<float>&, size_t) {}
+                                        const float*, size_t, std::vector<float>&, std::vector<float>&, size_t,
+                                        const uint32_t*) {}
 inline void MetalLlmBackend::eval_batch_prefill(uint32_t, size_t, float*, std::vector<std::vector<float>>&,
                                                 std::vector<std::vector<float>>&, size_t, float*, float*) {}
 inline void MetalLlmBackend::eval_layer_batch(uint32_t, uint32_t, size_t, float*, const KvPage4K*, const float*,
                                               const float*, size_t, const uint32_t*, std::vector<float>&,
-                                              std::vector<float>&, size_t) {}
+                                              std::vector<float>&, size_t, const uint32_t*) {}
 inline void MetalLlmBackend::eval_layer_async(uint32_t, uint32_t, const float*, const KvPage4K*, const float*,
-                                              const float*, size_t, std::vector<float>&, std::vector<float>&, size_t) {}
+                                              const float*, size_t, std::vector<float>&, std::vector<float>&, size_t,
+                                              const uint32_t*) {}
 inline void MetalLlmBackend::eval_layer_wait(float*) {}
 inline void MetalLlmBackend::eval_lm_head(const float*, float*) {}
 inline void MetalLlmBackend::eval_qkv_rope_batch(uint32_t, const float*, const uint32_t*, size_t,

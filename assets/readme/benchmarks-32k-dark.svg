@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 280" width="960" height="280" role="img" aria-label="OffRAM 32K direct NVMe benchmark comparison">
+  <rect width="960" height="280" rx="12" fill="#0B0F10" stroke="#26282E" stroke-width="1"/>
+  <line x1="480" y1="28" x2="480" y2="252" stroke="#26282E" stroke-width="1"/>
+
+  <g font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">
+    <text x="32" y="40" font-size="12" font-weight="600" letter-spacing="0.8" fill="#F5F4F0">32K DECODE LATENCY (p50, lower is better)</text>
+    <text x="32" y="60" font-size="11" fill="#A0A3AA">ms/token · direct NVMe · 576 MiB INT8 archive</text>
+
+    <text x="32" y="106" font-size="12" fill="#A0A3AA">OS mmap (cold)</text>
+    <rect x="32" y="114" width="330" height="22" rx="4" fill="#3A3E47"/>
+    <text x="372" y="130" font-size="12" font-weight="600" fill="#F5F4F0">546.7 ms</text>
+
+    <text x="32" y="164" font-size="12" font-weight="600" fill="#F5F4F0">OffRAM Async NVMe</text>
+    <rect x="32" y="172" width="29" height="22" rx="4" fill="#FF3B00"/>
+    <text x="71" y="188" font-size="12" font-weight="700" fill="#FF3B00">48.1 ms  (11.37x faster · 0.05% stall)</text>
+
+    <text x="32" y="222" font-size="12" fill="#A0A3AA">All-in-RAM ceiling</text>
+    <rect x="32" y="230" width="28" height="22" rx="4" fill="#525866"/>
+    <text x="70" y="246" font-size="12" fill="#A0A3AA">46.3 ms</text>
+  </g>
+
+  <g font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">
+    <text x="512" y="40" font-size="12" font-weight="600" letter-spacing="0.8" fill="#F5F4F0">32K KV RAM FOOTPRINT (lower is better)</text>
+    <text x="512" y="60" font-size="11" fill="#A0A3AA">MiB resident in RAM · 32K token context</text>
+
+    <text x="512" y="106" font-size="12" fill="#A0A3AA">FP16 Full KV (RAM)</text>
+    <rect x="512" y="114" width="320" height="22" rx="4" fill="#3A3E47"/>
+    <text x="842" y="130" font-size="12" font-weight="600" fill="#F5F4F0">1,152 MiB</text>
+
+    <text x="512" y="164" font-size="12" fill="#A0A3AA">INT8 Archive (on NVMe)</text>
+    <rect x="512" y="172" width="160" height="22" rx="4" fill="#525866"/>
+    <text x="682" y="188" font-size="12" fill="#A0A3AA">576 MiB</text>
+
+    <text x="512" y="222" font-size="12" font-weight="600" fill="#F5F4F0">OffRAM Resident RAM</text>
+    <rect x="512" y="230" width="21" height="22" rx="4" fill="#FF3B00"/>
+    <text x="543" y="246" font-size="12" font-weight="700" fill="#FF3B00">76.9 MiB  (-93.3%)</text>
+  </g>
+</svg>

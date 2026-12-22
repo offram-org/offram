@@ -52,7 +52,7 @@ struct EngineOptions {
 #else
     int n_gpu_layers = 0;
 #endif
-    size_t prefill_batch_size = 64;
+    size_t prefill_batch_size = 512;
 };
 
 namespace engine_detail {
@@ -340,11 +340,23 @@ public:
                 hot_cap_tokens_ +
                 static_cast<size_t>(lay_.tokens_per_page) * (SINK_PAGES + 4) +
                 std::max<size_t>(1, opts_.prefill_batch_size);
+            for (uint32_t l = 0; l < cfg_.n_layers; ++l) {
+                hot_k_[l].reserve(metal_hot_cap * static_cast<size_t>(lay_.kv_dim));
+                hot_v_[l].reserve(metal_hot_cap * static_cast<size_t>(lay_.kv_dim));
+            }
+            const size_t init_prefill_batch = std::min<size_t>(
+                std::max<size_t>(1, opts_.prefill_batch_size),
+                std::min<size_t>(std::max<size_t>(opts_.ctx_tokens, 64), 512));
             if (metal_.init(model_, lay_, opts_.n_gpu_layers, metal_hot_cap, top_k_pages_,
-                            std::max<size_t>(1, opts_.prefill_batch_size),
+                            init_prefill_batch,
                             model_.mapped_base(), model_.mapped_size())) {
                 const KvPage4K* slot_ptrs[3] = {slots_[0], slots_[1], slots_[2]};
                 (void)metal_.register_cold_slots(slot_ptrs, 3, top_k_pages_ * sizeof(KvPage4K));
+            }
+            if (metal_.is_active() && metal_.gpu_layers() == cfg_.n_layers) {
+                batch_h_.resize(init_prefill_batch * static_cast<size_t>(cfg_.d_model));
+            } else if (init_prefill_batch > 1) {
+                ensure_prefill_scratch(init_prefill_batch);
             }
         } catch (...) {
             cleanup();
@@ -443,6 +455,9 @@ public:
         for (size_t b = 0; b < B; ++b) {
             GgufModel::dequantize_row(*model_.token_embd(), static_cast<size_t>(tokens[b]),
                                       &batch_h_[b * D]);
+            if (cfg_.embd_scale != 1.0f) {
+                for (uint32_t i = 0; i < D; ++i) batch_h_[b * D + i] *= cfg_.embd_scale;
+            }
         }
 
         const uint32_t base_hot = static_cast<uint32_t>((hot_k_[0].size() / KD) - hot_head_tok_);
@@ -455,6 +470,11 @@ public:
         }
         GgufModel::matbatch(*model_.output_head(), nullptr, batch_h_norm_.data(),
                             batch_q8_d_.data(), B, out_logits_batch.data(), threads_);
+        if (cfg_.final_logit_softcap > 0.0f) {
+            const float cap = cfg_.final_logit_softcap;
+            const float inv_cap = 1.0f / cap;
+            for (float& lv : out_logits_batch) lv = cap * std::tanh(lv * inv_cap);
+        }
 
         cur_pos_ += B;
         eval_tokens_ += B;
@@ -478,10 +498,12 @@ public:
         }
 
         const uint64_t t_tok0 = now_ns();
-        const uint32_t HD = lay_.head_dim;
         const uint32_t NKH = lay_.n_kv_heads;
 
         GgufModel::dequantize_row(*model_.token_embd(), static_cast<size_t>(token_id), h_.data());
+        if (cfg_.embd_scale != 1.0f) {
+            for (float& hv : h_) hv *= cfg_.embd_scale;
+        }
 
         if (metal_.is_active() && cold_pages_ == 0) {
             float* gpu_logits = nullptr;
@@ -495,8 +517,8 @@ public:
                                        hot_k_, hot_v_, hot_head_tok_, gpu_logits);
             const uint32_t gpu_L = metal_.gpu_layers();
             if (gpu_L < cfg_.n_layers) {
-                const RopeCache rope = GgufModel::make_rope_cache(
-                    HD, static_cast<uint32_t>(cur_pos_), cfg_.rope_theta, cfg_.rope_neox);
+                const RopeCache rope = GgufModel::make_rope_cache_for_model(
+                    cfg_, model_.rope_freqs(), static_cast<uint32_t>(cur_pos_));
                 for (uint32_t l = gpu_L; l < cfg_.n_layers; ++l) {
                     cpu_eval_layer_single(l, rope, 0);
                 }
@@ -518,8 +540,8 @@ public:
         }
 
         const size_t n_layers = cfg_.n_layers;
-        const RopeCache rope = GgufModel::make_rope_cache(
-            HD, static_cast<uint32_t>(cur_pos_), cfg_.rope_theta, cfg_.rope_neox);
+        const RopeCache rope = GgufModel::make_rope_cache_for_model(
+            cfg_, model_.rope_freqs(), static_cast<uint32_t>(cur_pos_));
 
         for (uint32_t l = 0; l < n_layers; ++l) {
             req_local_pages_[l].clear();
@@ -558,16 +580,47 @@ public:
         } metal_guard{&metal_, false};
 
         auto submit_cold_layer = [&](uint32_t tl) {
-            const size_t k_budget = std::min(top_k_pages_, cold_pages_);
-            if (cold_pages_ <= top_k_pages_) {
-                req_local_pages_[tl].resize(k_budget);
-                for (size_t i = 0; i < k_budget; ++i) {
-                    req_local_pages_[tl][i] = static_cast<uint32_t>(i);
+            const bool use_swa = layer_uses_swa(tl);
+            const uint32_t swa = cfg_.sliding_window;
+            const uint32_t T = lay_.tokens_per_page;
+            if (use_swa) {
+                std::vector<uint32_t> in_win;
+                for (size_t i = 0; i < cold_pages_; ++i) {
+                    const size_t p_end = static_cast<size_t>(cold_index_[tl].page_start_pos[i]) + T;
+                    if (cur_pos_ < p_end - 1 + swa) {
+                        in_win.push_back(static_cast<uint32_t>(i));
+                    }
+                }
+                const size_t k_budget = std::min(top_k_pages_, in_win.size());
+                if (in_win.size() <= top_k_pages_) {
+                    req_local_pages_[tl] = std::move(in_win);
+                } else {
+                    std::partial_sort(in_win.begin(), in_win.begin() + static_cast<std::ptrdiff_t>(k_budget), in_win.end(),
+                                      [&](uint32_t a, uint32_t b) {
+                                          return cold_index_[tl].page_start_pos[a] > cold_index_[tl].page_start_pos[b];
+                                      });
+                    req_local_pages_[tl].assign(in_win.begin(), in_win.begin() + static_cast<std::ptrdiff_t>(k_budget));
                 }
             } else {
-                pred_ws_.predict_and_select(model_, lay_, tl, h_.data(), rope,
-                                             cold_index_[tl], 0, cold_pages_, k_budget, threads_,
-                                             req_local_pages_[tl], nullptr, 0, true);
+                const size_t k_budget = std::min(top_k_pages_, cold_pages_);
+                if (cold_pages_ <= top_k_pages_) {
+                    req_local_pages_[tl].resize(k_budget);
+                    for (size_t i = 0; i < k_budget; ++i) {
+                        req_local_pages_[tl][i] = static_cast<uint32_t>(i);
+                    }
+                } else if (cfg_.is_mla()) {
+                    std::vector<uint32_t> order(cold_pages_);
+                    for (size_t i = 0; i < cold_pages_; ++i) order[i] = static_cast<uint32_t>(i);
+                    std::partial_sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(k_budget), order.end(),
+                                      [&](uint32_t a, uint32_t b) {
+                                          return cold_index_[tl].page_start_pos[a] > cold_index_[tl].page_start_pos[b];
+                                      });
+                    req_local_pages_[tl].assign(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(k_budget));
+                } else {
+                    pred_ws_.predict_and_select(model_, lay_, tl, h_.data(), rope,
+                                                 cold_index_[tl], 0, cold_pages_, k_budget, threads_,
+                                                 req_local_pages_[tl], nullptr, 0, true);
+                }
             }
             if (!req_local_pages_[tl].empty()) {
                 req_phys_pages_[tl].resize(req_local_pages_[tl].size());
@@ -594,6 +647,7 @@ public:
         auto gather_cold_scales = [&](uint32_t tl, size_t fetched) {
             gathered_sk_.resize(fetched * NKH);
             gathered_sv_.resize(fetched * NKH);
+            gathered_cold_pos_.resize(fetched);
             for (size_t ci = 0; ci < fetched; ++ci) {
                 const uint32_t cid = req_local_pages_[tl][ci];
                 std::memcpy(&gathered_sk_[ci * NKH],
@@ -602,6 +656,7 @@ public:
                 std::memcpy(&gathered_sv_[ci * NKH],
                             &cold_index_[tl].scale_v[static_cast<size_t>(cid) * NKH],
                             NKH * sizeof(float));
+                gathered_cold_pos_[ci] = cold_index_[tl].page_start_pos[cid];
             }
         };
 
@@ -629,7 +684,8 @@ public:
                 metal_.eval_layer_async(l, static_cast<uint32_t>(cur_pos_),
                                         (l == 0) ? h_.data() : nullptr,
                                         slots_[l % 3], gathered_sk_.data(), gathered_sv_.data(),
-                                        fetched, hot_k_[l], hot_v_[l], hot_head_tok_);
+                                        fetched, hot_k_[l], hot_v_[l], hot_head_tok_,
+                                        fetched ? gathered_cold_pos_.data() : nullptr);
                 metal_guard.pending = true;
 
                 if (cold_pages_ > 0 && l + 2 < n_layers) {
@@ -727,11 +783,20 @@ public:
             }
 
             const uint64_t t_batch0 = now_ns();
-            ensure_prefill_scratch(B);
+            if (cold_pages_ == 0 && metal_.is_active() && metal_.gpu_layers() == cfg_.n_layers) {
+                if (batch_h_.size() < B * static_cast<size_t>(D)) {
+                    batch_h_.resize(B * static_cast<size_t>(D));
+                }
+            } else {
+                ensure_prefill_scratch(B);
+            }
             for (size_t b = 0; b < B; ++b) {
                 GgufModel::dequantize_row(*model_.token_embd(),
                                           static_cast<size_t>(tokens[cursor + b]),
                                           &batch_h_[b * D]);
+                if (cfg_.embd_scale != 1.0f) {
+                    for (uint32_t i = 0; i < D; ++i) batch_h_[b * D + i] *= cfg_.embd_scale;
+                }
             }
 
             const bool want_final_logits = (out_last_logits != nullptr) && (cursor + B == tokens.size());
@@ -765,10 +830,9 @@ public:
             } else {
                 const uint32_t n_layers = cfg_.n_layers;
                 const uint32_t NKH = lay_.n_kv_heads;
-                const uint32_t HD = lay_.head_dim;
                 for (size_t b = 0; b < B; ++b) {
-                    batch_ropes_[b] = GgufModel::make_rope_cache(
-                        HD, static_cast<uint32_t>(cur_pos_ + b), cfg_.rope_theta, cfg_.rope_neox);
+                    batch_ropes_[b] = GgufModel::make_rope_cache_for_model(
+                        cfg_, model_.rope_freqs(), static_cast<uint32_t>(cur_pos_ + b));
                 }
                 for (uint32_t l = 0; l < n_layers; ++l) {
                     req_local_pages_[l].clear();
@@ -792,42 +856,72 @@ public:
                 } inflight_guard{this};
 
                 auto submit_cold_batch = [&](uint32_t tl) {
-                    const size_t k_budget = std::min(top_k_pages_, cold_pages_);
-                    if (cold_pages_ <= top_k_pages_) {
-                        req_local_pages_[tl].resize(k_budget);
-                        for (size_t i = 0; i < k_budget; ++i) {
-                            req_local_pages_[tl][i] = static_cast<uint32_t>(i);
+                    const bool use_swa = layer_uses_swa(tl);
+                    const uint32_t swa = cfg_.sliding_window;
+                    if (use_swa) {
+                        std::vector<uint32_t> in_win;
+                        for (size_t i = 0; i < cold_pages_; ++i) {
+                            const size_t p_end = static_cast<size_t>(cold_index_[tl].page_start_pos[i]) + T;
+                            if (cur_pos_ < p_end - 1 + swa) {
+                                in_win.push_back(static_cast<uint32_t>(i));
+                            }
+                        }
+                        const size_t k_budget = std::min(top_k_pages_, in_win.size());
+                        if (in_win.size() <= top_k_pages_) {
+                            req_local_pages_[tl] = std::move(in_win);
+                        } else {
+                            std::partial_sort(in_win.begin(), in_win.begin() + static_cast<std::ptrdiff_t>(k_budget), in_win.end(),
+                                              [&](uint32_t a, uint32_t b) {
+                                                  return cold_index_[tl].page_start_pos[a] > cold_index_[tl].page_start_pos[b];
+                                              });
+                            req_local_pages_[tl].assign(in_win.begin(), in_win.begin() + static_cast<std::ptrdiff_t>(k_budget));
                         }
                     } else {
-                        pred_ws_.predict_and_select(model_, lay_, tl, &batch_h_[(B - 1) * D],
-                                                     batch_ropes_[B - 1], cold_index_[tl], 0,
-                                                     cold_pages_, k_budget, threads_,
-                                                     batch_pred_last_, nullptr, 0, false);
-                        pred_ws_.predict_and_select(model_, lay_, tl, &batch_h_[0],
-                                                     batch_ropes_[0], cold_index_[tl], 0,
-                                                     cold_pages_, k_budget, threads_,
-                                                     batch_pred_first_, nullptr, 0, false);
-                        req_local_pages_[tl].clear();
-                        req_local_pages_[tl].reserve(k_budget);
-                        std::memset(pred_ws_.picked_bitmap.data(), 0, cold_pages_);
-                        const size_t max_len = std::max(batch_pred_last_.size(), batch_pred_first_.size());
-                        for (size_t i = 0; i < max_len && req_local_pages_[tl].size() < k_budget; ++i) {
-                            if (i < batch_pred_last_.size()) {
-                                const uint32_t p = batch_pred_last_[i];
-                                if (!pred_ws_.picked_bitmap[p]) {
-                                    pred_ws_.picked_bitmap[p] = 1;
-                                    req_local_pages_[tl].push_back(p);
+                        const size_t k_budget = std::min(top_k_pages_, cold_pages_);
+                        if (cold_pages_ <= top_k_pages_) {
+                            req_local_pages_[tl].resize(k_budget);
+                            for (size_t i = 0; i < k_budget; ++i) {
+                                req_local_pages_[tl][i] = static_cast<uint32_t>(i);
+                            }
+                        } else if (cfg_.is_mla()) {
+                            std::vector<uint32_t> order(cold_pages_);
+                            for (size_t i = 0; i < cold_pages_; ++i) order[i] = static_cast<uint32_t>(i);
+                            std::partial_sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(k_budget), order.end(),
+                                              [&](uint32_t a, uint32_t b) {
+                                                  return cold_index_[tl].page_start_pos[a] > cold_index_[tl].page_start_pos[b];
+                                              });
+                            req_local_pages_[tl].assign(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(k_budget));
+                        } else {
+                            pred_ws_.predict_and_select(model_, lay_, tl, &batch_h_[(B - 1) * D],
+                                                         batch_ropes_[B - 1], cold_index_[tl], 0,
+                                                         cold_pages_, k_budget, threads_,
+                                                         batch_pred_last_, nullptr, 0, false);
+                            pred_ws_.predict_and_select(model_, lay_, tl, &batch_h_[0],
+                                                         batch_ropes_[0], cold_index_[tl], 0,
+                                                         cold_pages_, k_budget, threads_,
+                                                         batch_pred_first_, nullptr, 0, false);
+                            req_local_pages_[tl].clear();
+                            req_local_pages_[tl].reserve(k_budget);
+                            std::memset(pred_ws_.picked_bitmap.data(), 0, cold_pages_);
+                            const size_t max_len = std::max(batch_pred_last_.size(), batch_pred_first_.size());
+                            for (size_t i = 0; i < max_len && req_local_pages_[tl].size() < k_budget; ++i) {
+                                if (i < batch_pred_last_.size()) {
+                                    const uint32_t p = batch_pred_last_[i];
+                                    if (!pred_ws_.picked_bitmap[p]) {
+                                        pred_ws_.picked_bitmap[p] = 1;
+                                        req_local_pages_[tl].push_back(p);
+                                    }
+                                }
+                                if (req_local_pages_[tl].size() < k_budget && i < batch_pred_first_.size()) {
+                                    const uint32_t p = batch_pred_first_[i];
+                                    if (!pred_ws_.picked_bitmap[p]) {
+                                        pred_ws_.picked_bitmap[p] = 1;
+                                        req_local_pages_[tl].push_back(p);
+                                    }
                                 }
                             }
-                            if (req_local_pages_[tl].size() < k_budget && i < batch_pred_first_.size()) {
-                                const uint32_t p = batch_pred_first_[i];
-                                if (!pred_ws_.picked_bitmap[p]) {
-                                    pred_ws_.picked_bitmap[p] = 1;
-                                    req_local_pages_[tl].push_back(p);
-                                }
-                            }
+                            std::sort(req_local_pages_[tl].begin(), req_local_pages_[tl].end());
                         }
-                        std::sort(req_local_pages_[tl].begin(), req_local_pages_[tl].end());
                     }
                     if (!req_local_pages_[tl].empty()) {
                         req_phys_pages_[tl].resize(req_local_pages_[tl].size());
@@ -865,6 +959,7 @@ public:
                     if (metal_active && l < gpu_L) {
                         gathered_sk_.resize(fetched * NKH);
                         gathered_sv_.resize(fetched * NKH);
+                        gathered_cold_pos_.resize(fetched);
                         for (size_t ci = 0; ci < fetched; ++ci) {
                             const uint32_t cid = req_local_pages_[l][ci];
                             std::memcpy(&gathered_sk_[ci * NKH],
@@ -873,10 +968,12 @@ public:
                             std::memcpy(&gathered_sv_[ci * NKH],
                                         &cold_index_[l].scale_v[static_cast<size_t>(cid) * NKH],
                                         NKH * sizeof(float));
+                            gathered_cold_pos_[ci] = cold_index_[l].page_start_pos[cid];
                         }
                         metal_.eval_layer_batch(l, static_cast<uint32_t>(cur_pos_), B, batch_h_.data(),
                                                 slots_[l % 3], gathered_sk_.data(), gathered_sv_.data(),
-                                                fetched, nullptr, hot_k_[l], hot_v_[l], hot_head_tok_);
+                                                fetched, nullptr, hot_k_[l], hot_v_[l], hot_head_tok_,
+                                                fetched ? gathered_cold_pos_.data() : nullptr);
                     } else {
                         cpu_prefill_layer_single(l, B, base_hot, fetched);
                     }
@@ -1016,17 +1113,254 @@ private:
         GgufModel::rms_norm(h_in, *model_.output_norm(), cfg_.rms_eps, D, h_norm_.data());
         GgufModel::quantize_q8_0(h_norm_.data(), D, h_q8_.data());
         GgufModel::matvec(*model_.output_head(), nullptr, h_norm_.data(), h_q8_.data(), logits_out, threads_);
+        if (cfg_.final_logit_softcap > 0.0f) {
+            const float cap = cfg_.final_logit_softcap;
+            const float inv_cap = 1.0f / cap;
+            for (uint32_t i = 0; i < cfg_.vocab_size; ++i) {
+                logits_out[i] = cap * std::tanh(logits_out[i] * inv_cap);
+            }
+        }
+    }
+
+    bool layer_uses_swa(uint32_t l) const {
+        return cfg_.layer_uses_swa(l);
+    }
+
+    // DeepSeek MLA single-token layer forward (matrix-absorbed, packs c_kv in hot_k_/k_data and k_pe in hot_v_/v_data).
+    void cpu_eval_mla_token(uint32_t l, float* h_tok, uint32_t tok_pos, size_t n_cold_fetched,
+                            const KvPage4K* cold_pages_ptr) {
+        const auto& lw = model_.layer(l);
+        const uint32_t D = cfg_.d_model;
+        const uint32_t NH = cfg_.n_heads;
+        const uint32_t QLR = cfg_.q_lora_rank;
+        const uint32_t KVLR = cfg_.kv_lora_rank;
+        const uint32_t NOPE = cfg_.qk_nope_head_dim;
+        const uint32_t ROPE = cfg_.qk_rope_head_dim;
+        const uint32_t VD = cfg_.v_head_dim;
+        const uint32_t QHD = NOPE + ROPE; // key_length_mla
+        const uint32_t KD = lay_.kv_dim;  // max(KVLR, ROPE)
+        const uint32_t T = lay_.tokens_per_page;
+        const float mla_mscale = cfg_.effective_rope_mscale();
+        const float attn_scale = (mla_mscale * mla_mscale) / std::sqrt(static_cast<float>(QHD));
+
+        // Decoupled adjacent-pair RoPE cache for qk_rope_head_dim (rope_neox=false, preserves scaling/YaRN).
+        ModelConfig mla_rope_cfg = cfg_;
+        mla_rope_cfg.head_dim = ROPE;
+        mla_rope_cfg.rope_dim = ROPE;
+        mla_rope_cfg.rope_neox = false;
+        const RopeCache rope_pe = GgufModel::make_rope_cache_for_model(mla_rope_cfg, model_.rope_freqs(), tok_pos);
+
+        GgufModel::rms_norm(h_tok, *lw.attn_norm, cfg_.rms_eps, D, h_norm_.data());
+        GgufModel::quantize_q8_0(h_norm_.data(), D, h_q8_.data());
+
+        const size_t q_all_elems = static_cast<size_t>(NH) * QHD;
+        if (mla_q_all_.size() < q_all_elems) mla_q_all_.resize(q_all_elems);
+        if (QLR > 0 && lw.attn_q_a && lw.attn_q_a_norm && lw.attn_q_b) {
+            if (mla_q_lat_.size() < QLR) mla_q_lat_.resize(QLR);
+            const size_t ql_q8_n = (QLR + 31) / 32;
+            if (mla_q_lat_q8_.size() < ql_q8_n) mla_q_lat_q8_.resize(ql_q8_n);
+            GgufModel::matvec(*lw.attn_q_a, nullptr, h_norm_.data(), h_q8_.data(), mla_q_lat_.data(), threads_);
+            GgufModel::rms_norm(mla_q_lat_.data(), *lw.attn_q_a_norm, cfg_.rms_eps, QLR, mla_q_lat_.data());
+            GgufModel::quantize_q8_0(mla_q_lat_.data(), QLR, mla_q_lat_q8_.data());
+            GgufModel::matvec(*lw.attn_q_b, nullptr, mla_q_lat_.data(), mla_q_lat_q8_.data(), mla_q_all_.data(), threads_);
+        } else {
+            GgufModel::matvec(*lw.wq, lw.bq, h_norm_.data(), h_q8_.data(), mla_q_all_.data(), threads_);
+        }
+        // Apply decoupled RoPE to tail slice [NOPE .. NOPE+ROPE) of each head
+        for (uint32_t h = 0; h < NH; ++h) {
+            GgufModel::apply_rope_cached(mla_q_all_.data() + static_cast<size_t>(h) * QHD + NOPE, 1, ROPE, rope_pe);
+        }
+
+        // Compressed KV projection: [c_kv_raw(KVLR), k_pe_raw(ROPE)]
+        const size_t kva_elems = static_cast<size_t>(KVLR) + ROPE;
+        if (mla_kv_a_.size() < kva_elems) mla_kv_a_.resize(kva_elems);
+        if (mla_c_kv_pad_.size() < KD) mla_c_kv_pad_.resize(KD);
+        if (mla_k_pe_pad_.size() < KD) mla_k_pe_pad_.resize(KD);
+        GgufModel::matvec(*lw.attn_kv_a_mqa, nullptr, h_norm_.data(), h_q8_.data(), mla_kv_a_.data(), threads_);
+        GgufModel::rms_norm(mla_kv_a_.data(), *lw.attn_kv_a_norm, cfg_.rms_eps, KVLR, mla_c_kv_pad_.data());
+        if (KVLR < KD) std::fill(mla_c_kv_pad_.begin() + KVLR, mla_c_kv_pad_.begin() + KD, 0.0f);
+        std::memcpy(mla_k_pe_pad_.data(), mla_kv_a_.data() + KVLR, ROPE * sizeof(float));
+        if (ROPE < KD) std::fill(mla_k_pe_pad_.begin() + ROPE, mla_k_pe_pad_.begin() + KD, 0.0f);
+        GgufModel::apply_rope_cached(mla_k_pe_pad_.data(), 1, ROPE, rope_pe);
+
+        hot_k_[l].insert(hot_k_[l].end(), mla_c_kv_pad_.begin(), mla_c_kv_pad_.begin() + KD);
+        hot_v_[l].insert(hot_v_[l].end(), mla_k_pe_pad_.begin(), mla_k_pe_pad_.begin() + KD);
+
+        // Absorb attn_k_b [ne0=NOPE, ne1=KVLR, ne2=NH] into q_nope and compute latent attention
+        const size_t n_sinks = hot_sink_[l].size();
+        const size_t n_hot = (hot_k_[l].size() / KD) - hot_head_tok_;
+        const float* hot_ckv_base = hot_k_[l].data() + hot_head_tok_ * KD;
+        const float* hot_kpe_base = hot_v_[l].data() + hot_head_tok_ * KD;
+
+        const bool use_split_kb_vb = (lw.attn_k_b != nullptr && lw.attn_v_b != nullptr);
+        const size_t attn_out_dim = static_cast<size_t>(NH) * VD;
+        if (mla_out_.size() < attn_out_dim) mla_out_.resize(attn_out_dim);
+        const size_t total_tok = n_sinks * T + n_cold_fetched * T + n_hot;
+
+        parallel_for_chunks(NH, threads_, [&](size_t /*tid*/, size_t h_beg, size_t h_end) {
+            thread_local std::vector<float> q_abs;
+            thread_local std::vector<float> o_lat;
+            thread_local std::vector<float> kb_row;
+            thread_local std::vector<float> vb_row;
+            thread_local std::vector<float> kvb_row;
+            thread_local std::vector<float> scores;
+            if (q_abs.size() < KVLR) q_abs.resize(KVLR);
+            if (o_lat.size() < KVLR) o_lat.resize(KVLR);
+            if (kb_row.size() < NOPE) kb_row.resize(NOPE);
+            if (vb_row.size() < KVLR) vb_row.resize(KVLR);
+            if (kvb_row.size() < KVLR) kvb_row.resize(KVLR);
+            if (scores.size() < total_tok) scores.resize(total_tok);
+
+            for (size_t h_sz = h_beg; h_sz < h_end; ++h_sz) {
+                const uint32_t h = static_cast<uint32_t>(h_sz);
+                const float* q_nope = mla_q_all_.data() + static_cast<size_t>(h) * QHD;
+                const float* q_pe = q_nope + NOPE;
+                if (use_split_kb_vb) {
+                    for (uint32_t j = 0; j < KVLR; ++j) {
+                        const size_t r = static_cast<size_t>(h) * KVLR + j;
+                        GgufModel::dequantize_row(*lw.attn_k_b, r, kb_row.data());
+                        q_abs[j] = dot_f32_simd(kb_row.data(), q_nope, NOPE);
+                    }
+                } else {
+                    // Combined attn_kv_b [KVLR, NH * (NOPE + VD)]
+                    std::fill(q_abs.begin(), q_abs.begin() + KVLR, 0.0f);
+                    const size_t h_off = static_cast<size_t>(h) * (NOPE + VD);
+                    for (uint32_t i = 0; i < NOPE; ++i) {
+                        GgufModel::dequantize_row(*lw.attn_kv_b, h_off + i, kvb_row.data());
+                        const float qi = q_nope[i];
+                        for (uint32_t j = 0; j < KVLR; ++j) q_abs[j] += kvb_row[j] * qi;
+                    }
+                }
+
+                size_t si = 0;
+                float max_s = -std::numeric_limits<float>::infinity();
+                for (size_t sp = 0; sp < n_sinks; ++sp) {
+                    const KvPage4K& pg = hot_sink_[l][sp];
+                    const float sk = sink_scale_k_[l][sp];
+                    const float sv = sink_scale_v_[l][sp];
+                    for (uint32_t t = 0; t < T; ++t) {
+                        const float s1 = dot_f32_i8_simd(q_abs.data(), lay_.page_k(pg, t, 0), KVLR) * sk;
+                        const float s2 = dot_f32_i8_simd(q_pe, lay_.page_v(pg, t, 0), ROPE) * sv;
+                        const float sc = (s1 + s2) * attn_scale;
+                        scores[si++] = sc;
+                        if (sc > max_s) max_s = sc;
+                    }
+                }
+                for (size_t ci = 0; ci < n_cold_fetched; ++ci) {
+                    const uint32_t cid = req_local_pages_[l][ci];
+                    const KvPage4K& pg = cold_pages_ptr[ci];
+                    const float sk = cold_index_[l].scale_k[cid];
+                    const float sv = cold_index_[l].scale_v[cid];
+                    for (uint32_t t = 0; t < T; ++t) {
+                        const float s1 = dot_f32_i8_simd(q_abs.data(), lay_.page_k(pg, t, 0), KVLR) * sk;
+                        const float s2 = dot_f32_i8_simd(q_pe, lay_.page_v(pg, t, 0), ROPE) * sv;
+                        const float sc = (s1 + s2) * attn_scale;
+                        scores[si++] = sc;
+                        if (sc > max_s) max_s = sc;
+                    }
+                }
+                for (size_t ht = 0; ht < n_hot; ++ht) {
+                    const float s1 = dot_f32_simd(q_abs.data(), hot_ckv_base + ht * KD, KVLR);
+                    const float s2 = dot_f32_simd(q_pe, hot_kpe_base + ht * KD, ROPE);
+                    const float sc = (s1 + s2) * attn_scale;
+                    scores[si++] = sc;
+                    if (sc > max_s) max_s = sc;
+                }
+
+                float sum_e = 0.0f;
+                if (std::isfinite(max_s)) {
+                    for (size_t i = 0; i < si; ++i) {
+                        scores[i] = std::isfinite(scores[i]) ? std::exp(scores[i] - max_s) : 0.0f;
+                        sum_e += scores[i];
+                    }
+                } else {
+                    std::fill(scores.begin(), scores.begin() + static_cast<std::ptrdiff_t>(si), 0.0f);
+                }
+                const float inv_sum = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
+                std::fill(o_lat.begin(), o_lat.begin() + KVLR, 0.0f);
+
+                size_t wi = 0;
+                for (size_t sp = 0; sp < n_sinks; ++sp) {
+                    const KvPage4K& pg = hot_sink_[l][sp];
+                    const float sk = sink_scale_k_[l][sp];
+                    for (uint32_t t = 0; t < T; ++t) {
+                        const float w = scores[wi++] * inv_sum;
+                        if (w != 0.0f) accum_weighted_i8_simd(o_lat.data(), w * sk, lay_.page_k(pg, t, 0), KVLR);
+                    }
+                }
+                for (size_t ci = 0; ci < n_cold_fetched; ++ci) {
+                    const uint32_t cid = req_local_pages_[l][ci];
+                    const KvPage4K& pg = cold_pages_ptr[ci];
+                    const float sk = cold_index_[l].scale_k[cid];
+                    for (uint32_t t = 0; t < T; ++t) {
+                        const float w = scores[wi++] * inv_sum;
+                        if (w != 0.0f) accum_weighted_i8_simd(o_lat.data(), w * sk, lay_.page_k(pg, t, 0), KVLR);
+                    }
+                }
+                for (size_t ht = 0; ht < n_hot; ++ht) {
+                    const float w = scores[wi++] * inv_sum;
+                    if (w != 0.0f) {
+                        const float* ck = hot_ckv_base + ht * KD;
+                        for (uint32_t j = 0; j < KVLR; ++j) o_lat[j] += w * ck[j];
+                    }
+                }
+
+                float* oh = mla_out_.data() + static_cast<size_t>(h) * VD;
+                if (use_split_kb_vb) {
+                    for (uint32_t d = 0; d < VD; ++d) {
+                        const size_t r = static_cast<size_t>(h) * VD + d;
+                        GgufModel::dequantize_row(*lw.attn_v_b, r, vb_row.data());
+                        oh[d] = dot_f32_simd(vb_row.data(), o_lat.data(), KVLR);
+                    }
+                } else {
+                    const size_t v_off = static_cast<size_t>(h) * (NOPE + VD) + NOPE;
+                    for (uint32_t d = 0; d < VD; ++d) {
+                        GgufModel::dequantize_row(*lw.attn_kv_b, v_off + d, vb_row.data());
+                        oh[d] = dot_f32_simd(vb_row.data(), o_lat.data(), KVLR);
+                    }
+                }
+            }
+        });
+
+        const size_t out_q8_n = (attn_out_dim + 31) / 32;
+        if (mla_out_q8_.size() < out_q8_n) mla_out_q8_.resize(out_q8_n);
+        GgufModel::quantize_q8_0(mla_out_.data(), attn_out_dim, mla_out_q8_.data());
+        GgufModel::matvec(*lw.wo, nullptr, mla_out_.data(), mla_out_q8_.data(), proj_out_.data(), threads_);
+        if (lw.attn_post_norm) {
+            GgufModel::rms_norm(proj_out_.data(), *lw.attn_post_norm, cfg_.rms_eps, D, proj_out_.data());
+        }
+        for (uint32_t i = 0; i < D; ++i) h_tok[i] += proj_out_[i];
+        if (lw.is_moe()) {
+            model_.forward_moe_residual(l, h_tok, h_norm_.data(), h_q8_.data(),
+                                        router_logits_.data(), gate_buf_.data(), up_buf_.data(),
+                                        ffn_q8_.data(), moe_exp_out_.data(), proj_out_.data(),
+                                        shexp_gate_.data(), shexp_up_.data(), shexp_q8_.data(),
+                                        threads_);
+        } else {
+            model_.forward_ffn_residual(l, h_tok, h_norm_.data(), h_q8_.data(),
+                                        gate_buf_.data(), up_buf_.data(), ffn_q8_.data(),
+                                        proj_out_.data(), threads_);
+        }
     }
 
     void cpu_eval_layer_single(uint32_t l, const RopeCache& rope, size_t fetched) {
+        if (cfg_.is_mla()) {
+            cpu_eval_mla_token(l, h_.data(), static_cast<uint32_t>(cur_pos_), fetched, slots_[l % 3]);
+            return;
+        }
         const uint32_t D = cfg_.d_model;
         const uint32_t NH = lay_.n_heads;
         const uint32_t NKH = lay_.n_kv_heads;
         const uint32_t HD = lay_.head_dim;
+        const uint32_t QD = NH * HD;
         const uint32_t KD = lay_.kv_dim;
         const uint32_t T = lay_.tokens_per_page;
         const uint32_t GS = lay_.group_size;
         const float inv_sqrt_hd = 1.0f / std::sqrt(static_cast<float>(HD));
+        const float attn_cap = cfg_.attn_logit_softcap;
+        const float inv_attn_cap = (attn_cap > 0.0f) ? (1.0f / attn_cap) : 0.0f;
+        const bool use_swa = layer_uses_swa(l);
+        const uint32_t swa = cfg_.sliding_window;
 
         const auto& lw = model_.layer(l);
         GgufModel::rms_norm(h_.data(), *lw.attn_norm, cfg_.rms_eps, D, h_norm_.data());
@@ -1034,6 +1368,12 @@ private:
         GgufModel::matvec(*lw.wq, lw.bq, h_norm_.data(), h_q8_.data(), q_.data(), threads_);
         GgufModel::matvec(*lw.wk, lw.bk, h_norm_.data(), h_q8_.data(), k_.data(), threads_);
         GgufModel::matvec(*lw.wv, lw.bv, h_norm_.data(), h_q8_.data(), v_.data(), threads_);
+        if (lw.attn_q_norm) {
+            GgufModel::apply_qk_norm(q_.data(), lw.attn_q_norm, cfg_.rms_eps, NH, HD);
+        }
+        if (lw.attn_k_norm) {
+            GgufModel::apply_qk_norm(k_.data(), lw.attn_k_norm, cfg_.rms_eps, NKH, HD);
+        }
         GgufModel::apply_rope_cached(q_.data(), NH, HD, rope);
         GgufModel::apply_rope_cached(k_.data(), NKH, HD, rope);
 
@@ -1045,6 +1385,7 @@ private:
         const size_t n_hot = (hot_k_[l].size() / KD) - hot_head_tok_;
         const float* hot_k_base = hot_k_[l].data() + hot_head_tok_ * KD;
         const float* hot_v_base = hot_v_[l].data() + hot_head_tok_ * KD;
+        const size_t hot_pos0 = (cur_pos_ + 1 >= n_hot) ? (cur_pos_ + 1 - n_hot) : 0;
 
         parallel_for_chunks(NH, threads_, [&](size_t /*tid*/, size_t qh_beg, size_t qh_end) {
             thread_local std::vector<float> s_sink;
@@ -1065,7 +1406,13 @@ private:
                     const KvPage4K& pg = hot_sink_[l][sp];
                     const float sk = sink_scale_k_[l][sp * NKH + kh] * inv_sqrt_hd;
                     for (uint32_t t = 0; t < T; ++t) {
-                        const float sc = dot_f32_i8_simd(qv, lay_.page_k(pg, t, kh), HD) * sk;
+                        const size_t tok_pos = sp * T + t;
+                        if (use_swa && cur_pos_ >= tok_pos + swa) {
+                            s_sink[sp * T + t] = -1e30f;
+                            continue;
+                        }
+                        float sc = dot_f32_i8_simd(qv, lay_.page_k(pg, t, kh), HD) * sk;
+                        if (attn_cap > 0.0f) sc = attn_cap * std::tanh(sc * inv_attn_cap);
                         s_sink[sp * T + t] = sc;
                         if (sc > max_s) max_s = sc;
                     }
@@ -1074,25 +1421,37 @@ private:
                 for (size_t ci = 0; ci < n_cold_fetched; ++ci) {
                     const uint32_t cid = req_local_pages_[l][ci];
                     const KvPage4K& pg = slots_[l % 3][ci];
+                    const size_t pg_pos0 = cold_index_[l].page_start_pos[cid];
                     const float sk = cold_index_[l].scale_k[static_cast<size_t>(cid) * NKH + kh] * inv_sqrt_hd;
                     for (uint32_t t = 0; t < T; ++t) {
-                        const float sc = dot_f32_i8_simd(qv, lay_.page_k(pg, t, kh), HD) * sk;
+                        if (use_swa && cur_pos_ >= (pg_pos0 + t) + swa) {
+                            s_cold[ci * T + t] = -1e30f;
+                            continue;
+                        }
+                        float sc = dot_f32_i8_simd(qv, lay_.page_k(pg, t, kh), HD) * sk;
+                        if (attn_cap > 0.0f) sc = attn_cap * std::tanh(sc * inv_attn_cap);
                         s_cold[ci * T + t] = sc;
                         if (sc > max_s) max_s = sc;
                     }
                 }
 
                 for (size_t ht = 0; ht < n_hot; ++ht) {
+                    const size_t tok_pos = hot_pos0 + ht;
+                    if (use_swa && cur_pos_ >= tok_pos + swa) {
+                        s_hot[ht] = -1e30f;
+                        continue;
+                    }
                     const float* hk = hot_k_base + ht * KD + kh * HD;
-                    const float sc = dot_f32_simd(qv, hk, HD) * inv_sqrt_hd;
+                    float sc = dot_f32_simd(qv, hk, HD) * inv_sqrt_hd;
+                    if (attn_cap > 0.0f) sc = attn_cap * std::tanh(sc * inv_attn_cap);
                     s_hot[ht] = sc;
                     if (sc > max_s) max_s = sc;
                 }
 
                 float sum_e = 0.0f;
-                for (float& sc : s_sink) { sc = std::exp(sc - max_s); sum_e += sc; }
-                for (float& sc : s_cold) { sc = std::exp(sc - max_s); sum_e += sc; }
-                for (float& sc : s_hot)  { sc = std::exp(sc - max_s); sum_e += sc; }
+                for (float& sc : s_sink) { sc = (sc <= -1e29f) ? 0.0f : std::exp(sc - max_s); sum_e += sc; }
+                for (float& sc : s_cold) { sc = (sc <= -1e29f) ? 0.0f : std::exp(sc - max_s); sum_e += sc; }
+                for (float& sc : s_hot)  { sc = (sc <= -1e29f) ? 0.0f : std::exp(sc - max_s); sum_e += sc; }
                 const float inv_sum = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
 
                 float* out_head = &attn_out_[qh * HD];
@@ -1103,6 +1462,7 @@ private:
                     const float sv = sink_scale_v_[l][sp * NKH + kh];
                     for (uint32_t t = 0; t < T; ++t) {
                         const float w = s_sink[sp * T + t] * inv_sum;
+                        if (w == 0.0f) continue;
                         accum_weighted_i8_simd(out_head, w * sv, lay_.page_v(pg, t, kh), HD);
                     }
                 }
@@ -1113,12 +1473,14 @@ private:
                     const float sv = cold_index_[l].scale_v[static_cast<size_t>(cid) * NKH + kh];
                     for (uint32_t t = 0; t < T; ++t) {
                         const float w = s_cold[ci * T + t] * inv_sum;
+                        if (w == 0.0f) continue;
                         accum_weighted_i8_simd(out_head, w * sv, lay_.page_v(pg, t, kh), HD);
                     }
                 }
 
                 for (size_t ht = 0; ht < n_hot; ++ht) {
                     const float w = s_hot[ht] * inv_sum;
+                    if (w == 0.0f) continue;
                     const float* hv = hot_v_base + ht * KD + kh * HD;
                     for (uint32_t d = 0; d < HD; ++d) {
                         out_head[d] += w * hv[d];
@@ -1127,46 +1489,81 @@ private:
             }
         });
 
-        GgufModel::quantize_q8_0(attn_out_.data(), D, h_q8_.data());
+        GgufModel::quantize_q8_0(attn_out_.data(), QD, h_q8_.data());
         GgufModel::matvec(*lw.wo, nullptr, attn_out_.data(), h_q8_.data(), proj_out_.data(), threads_);
+        if (lw.attn_post_norm) {
+            GgufModel::rms_norm(proj_out_.data(), *lw.attn_post_norm, cfg_.rms_eps, D, proj_out_.data());
+        }
         for (uint32_t i = 0; i < D; ++i) {
             h_[i] += proj_out_[i];
         }
-        model_.forward_ffn_residual(l, h_.data(), h_norm_.data(), h_q8_.data(),
-                                    gate_buf_.data(), up_buf_.data(), ffn_q8_.data(),
-                                    proj_out_.data(), threads_);
+        if (lw.is_moe()) {
+            model_.forward_moe_residual(l, h_.data(), h_norm_.data(), h_q8_.data(),
+                                        router_logits_.data(), gate_buf_.data(), up_buf_.data(),
+                                        ffn_q8_.data(), moe_exp_out_.data(), proj_out_.data(),
+                                        shexp_gate_.data(), shexp_up_.data(), shexp_q8_.data(),
+                                        threads_);
+        } else {
+            model_.forward_ffn_residual(l, h_.data(), h_norm_.data(), h_q8_.data(),
+                                        gate_buf_.data(), up_buf_.data(), ffn_q8_.data(),
+                                        proj_out_.data(), threads_);
+        }
     }
 
     void ensure_prefill_scratch(size_t B) {
         if (B <= prefill_batch_cap_) return;
         prefill_batch_cap_ = B;
         const size_t D = cfg_.d_model;
-        const size_t FFN = cfg_.ffn_dim;
+        if (cfg_.is_mla()) {
+            batch_h_.resize(B * D);
+            batch_h_norm_.resize(B * D);
+            batch_q8_d_.resize(B * (D / 32));
+            batch_ropes_.resize(B);
+            return;
+        }
+        const size_t QD = static_cast<size_t>(lay_.n_heads) * lay_.head_dim;
+        const size_t max_ffn = std::max({static_cast<size_t>(cfg_.ffn_dim),
+                                         static_cast<size_t>(cfg_.expert_ffn_dim),
+                                         static_cast<size_t>(cfg_.shared_ffn_dim)});
         const size_t KD = lay_.kv_dim;
         batch_h_.resize(B * D);
         batch_h_norm_.resize(B * D);
-        batch_q_.resize(B * D);
+        batch_q_.resize(B * QD);
         batch_k_.resize(B * KD);
         batch_v_.resize(B * KD);
-        batch_attn_out_.resize(B * D);
+        batch_attn_out_.resize(B * QD);
         batch_proj_out_.resize(B * D);
-        batch_gate_.resize(B * FFN);
-        batch_up_.resize(B * FFN);
+        batch_gate_.resize(B * max_ffn);
+        batch_up_.resize(B * max_ffn);
         batch_q8_d_.resize(B * (D / 32));
-        batch_q8_ffn_.resize(B * (FFN / 32));
+        batch_q8_wo_.resize(B * (QD / 32));
+        batch_q8_ffn_.resize(B * (max_ffn / 32));
         batch_ropes_.resize(B);
     }
 
     void cpu_prefill_layer_single(uint32_t l, size_t B, uint32_t base_hot, size_t n_cold_fetched) {
+        if (cfg_.is_mla()) {
+            const uint32_t D = cfg_.d_model;
+            for (size_t b = 0; b < B; ++b) {
+                cpu_eval_mla_token(l, &batch_h_[b * D], static_cast<uint32_t>(cur_pos_ + b),
+                                   n_cold_fetched, slots_[l % 3]);
+            }
+            return;
+        }
         const uint32_t D = cfg_.d_model;
         const uint32_t FFN = cfg_.ffn_dim;
         const uint32_t NH = lay_.n_heads;
         const uint32_t NKH = lay_.n_kv_heads;
         const uint32_t HD = lay_.head_dim;
+        const uint32_t QD = NH * HD;
         const uint32_t KD = lay_.kv_dim;
         const uint32_t T = lay_.tokens_per_page;
         const uint32_t GS = lay_.group_size;
         const float inv_sqrt_hd = 1.0f / std::sqrt(static_cast<float>(HD));
+        const float attn_cap = cfg_.attn_logit_softcap;
+        const float inv_attn_cap = (attn_cap > 0.0f) ? (1.0f / attn_cap) : 0.0f;
+        const bool use_swa = layer_uses_swa(l);
+        const uint32_t swa = cfg_.sliding_window;
 
         const auto& lw = model_.layer(l);
         for (size_t b = 0; b < B; ++b) {
@@ -1178,7 +1575,13 @@ private:
         GgufModel::matbatch(*lw.wv, lw.bv, batch_h_norm_.data(), batch_q8_d_.data(), B, batch_v_.data(), threads_);
 
         for (size_t b = 0; b < B; ++b) {
-            GgufModel::apply_rope_cached(&batch_q_[b * D], NH, HD, batch_ropes_[b]);
+            if (lw.attn_q_norm) {
+                GgufModel::apply_qk_norm(&batch_q_[b * QD], lw.attn_q_norm, cfg_.rms_eps, NH, HD);
+            }
+            if (lw.attn_k_norm) {
+                GgufModel::apply_qk_norm(&batch_k_[b * KD], lw.attn_k_norm, cfg_.rms_eps, NKH, HD);
+            }
+            GgufModel::apply_rope_cached(&batch_q_[b * QD], NH, HD, batch_ropes_[b]);
             GgufModel::apply_rope_cached(&batch_k_[b * KD], NKH, HD, batch_ropes_[b]);
         }
 
@@ -1188,6 +1591,7 @@ private:
         const size_t n_sinks = hot_sink_[l].size();
         const float* hot_k_base = hot_k_[l].data() + hot_head_tok_ * KD;
         const float* hot_v_base = hot_v_[l].data() + hot_head_tok_ * KD;
+        const size_t hot_pos0 = (cur_pos_ >= base_hot) ? (cur_pos_ - base_hot) : 0;
 
         parallel_for_chunks(NH, threads_, [&](size_t /*tid*/, size_t qh_beg, size_t qh_end) {
             thread_local std::vector<float> s_sink;
@@ -1200,7 +1604,8 @@ private:
                 const uint32_t qh = static_cast<uint32_t>(qh_i);
                 const uint32_t kh = qh / GS;
                 for (size_t b = 0; b < B; ++b) {
-                    const float* qv = &batch_q_[b * D + qh * HD];
+                    const float* qv = &batch_q_[b * QD + qh * HD];
+                    const size_t q_pos = cur_pos_ + b;
                     const size_t n_hot_causal = static_cast<size_t>(base_hot) + b + 1;
                     float max_s = -1e30f;
 
@@ -1208,7 +1613,13 @@ private:
                         const KvPage4K& pg = hot_sink_[l][sp];
                         const float sk = sink_scale_k_[l][sp * NKH + kh] * inv_sqrt_hd;
                         for (uint32_t t = 0; t < T; ++t) {
-                            const float sc = dot_f32_i8_simd(qv, lay_.page_k(pg, t, kh), HD) * sk;
+                            const size_t tok_pos = sp * T + t;
+                            if (use_swa && q_pos >= tok_pos + swa) {
+                                s_sink[sp * T + t] = -1e30f;
+                                continue;
+                            }
+                            float sc = dot_f32_i8_simd(qv, lay_.page_k(pg, t, kh), HD) * sk;
+                            if (attn_cap > 0.0f) sc = attn_cap * std::tanh(sc * inv_attn_cap);
                             s_sink[sp * T + t] = sc;
                             if (sc > max_s) max_s = sc;
                         }
@@ -1216,36 +1627,48 @@ private:
                     for (size_t ci = 0; ci < n_cold_fetched; ++ci) {
                         const uint32_t cid = req_local_pages_[l][ci];
                         const KvPage4K& pg = slots_[l % 3][ci];
+                        const size_t pg_pos0 = cold_index_[l].page_start_pos[cid];
                         const float sk = cold_index_[l].scale_k[static_cast<size_t>(cid) * NKH + kh] * inv_sqrt_hd;
                         for (uint32_t t = 0; t < T; ++t) {
-                            const float sc = dot_f32_i8_simd(qv, lay_.page_k(pg, t, kh), HD) * sk;
+                            if (use_swa && q_pos >= (pg_pos0 + t) + swa) {
+                                s_cold[ci * T + t] = -1e30f;
+                                continue;
+                            }
+                            float sc = dot_f32_i8_simd(qv, lay_.page_k(pg, t, kh), HD) * sk;
+                            if (attn_cap > 0.0f) sc = attn_cap * std::tanh(sc * inv_attn_cap);
                             s_cold[ci * T + t] = sc;
                             if (sc > max_s) max_s = sc;
                         }
                     }
                     for (size_t ht = 0; ht < n_hot_causal; ++ht) {
+                        const size_t tok_pos = hot_pos0 + ht;
+                        if (use_swa && q_pos >= tok_pos + swa) {
+                            s_hot[ht] = -1e30f;
+                            continue;
+                        }
                         const float* hk = hot_k_base + ht * KD + kh * HD;
-                        const float sc = dot_f32_simd(qv, hk, HD) * inv_sqrt_hd;
+                        float sc = dot_f32_simd(qv, hk, HD) * inv_sqrt_hd;
+                        if (attn_cap > 0.0f) sc = attn_cap * std::tanh(sc * inv_attn_cap);
                         s_hot[ht] = sc;
                         if (sc > max_s) max_s = sc;
                     }
 
                     float sum_e = 0.0f;
                     for (size_t i = 0; i < n_sinks * T; ++i) {
-                        s_sink[i] = std::exp(s_sink[i] - max_s);
+                        s_sink[i] = (s_sink[i] <= -1e29f) ? 0.0f : std::exp(s_sink[i] - max_s);
                         sum_e += s_sink[i];
                     }
                     for (size_t i = 0; i < n_cold_fetched * T; ++i) {
-                        s_cold[i] = std::exp(s_cold[i] - max_s);
+                        s_cold[i] = (s_cold[i] <= -1e29f) ? 0.0f : std::exp(s_cold[i] - max_s);
                         sum_e += s_cold[i];
                     }
                     for (size_t ht = 0; ht < n_hot_causal; ++ht) {
-                        s_hot[ht] = std::exp(s_hot[ht] - max_s);
+                        s_hot[ht] = (s_hot[ht] <= -1e29f) ? 0.0f : std::exp(s_hot[ht] - max_s);
                         sum_e += s_hot[ht];
                     }
                     const float inv_sum = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
 
-                    float* out_head = &batch_attn_out_[b * D + qh * HD];
+                    float* out_head = &batch_attn_out_[b * QD + qh * HD];
                     std::memset(out_head, 0, HD * sizeof(float));
 
                     for (size_t sp = 0; sp < n_sinks; ++sp) {
@@ -1253,6 +1676,7 @@ private:
                         const float sv = sink_scale_v_[l][sp * NKH + kh];
                         for (uint32_t t = 0; t < T; ++t) {
                             const float w = s_sink[sp * T + t] * inv_sum;
+                            if (w == 0.0f) continue;
                             accum_weighted_i8_simd(out_head, w * sv, lay_.page_v(pg, t, kh), HD);
                         }
                     }
@@ -1262,11 +1686,13 @@ private:
                         const float sv = cold_index_[l].scale_v[static_cast<size_t>(cid) * NKH + kh];
                         for (uint32_t t = 0; t < T; ++t) {
                             const float w = s_cold[ci * T + t] * inv_sum;
+                            if (w == 0.0f) continue;
                             accum_weighted_i8_simd(out_head, w * sv, lay_.page_v(pg, t, kh), HD);
                         }
                     }
                     for (size_t ht = 0; ht < n_hot_causal; ++ht) {
                         const float w = s_hot[ht] * inv_sum;
+                        if (w == 0.0f) continue;
                         const float* hv = hot_v_base + ht * KD + kh * HD;
                         for (uint32_t d = 0; d < HD; ++d) {
                             out_head[d] += w * hv[d];
@@ -1277,37 +1703,62 @@ private:
         });
 
         for (size_t b = 0; b < B; ++b) {
-            GgufModel::quantize_q8_0(&batch_attn_out_[b * D], D, &batch_q8_d_[b * (D / 32)]);
+            GgufModel::quantize_q8_0(&batch_attn_out_[b * QD], QD, &batch_q8_wo_[b * (QD / 32)]);
         }
-        GgufModel::matbatch(*lw.wo, nullptr, batch_attn_out_.data(), batch_q8_d_.data(), B, batch_proj_out_.data(), threads_);
+        GgufModel::matbatch(*lw.wo, nullptr, batch_attn_out_.data(), batch_q8_wo_.data(), B, batch_proj_out_.data(), threads_);
         for (size_t b = 0; b < B; ++b) {
-            for (uint32_t i = 0; i < D; ++i) batch_h_[b * D + i] += batch_proj_out_[b * D + i];
-            GgufModel::rms_norm(&batch_h_[b * D], *lw.ffn_norm, cfg_.rms_eps, D, &batch_h_norm_[b * D]);
-            GgufModel::quantize_q8_0(&batch_h_norm_[b * D], D, &batch_q8_d_[b * (D / 32)]);
-        }
-        GgufModel::matbatch(*lw.w_gate, nullptr, batch_h_norm_.data(), batch_q8_d_.data(), B, batch_gate_.data(), threads_);
-        GgufModel::matbatch(*lw.w_up, nullptr, batch_h_norm_.data(), batch_q8_d_.data(), B, batch_up_.data(), threads_);
-        for (size_t b = 0; b < B; ++b) {
-            float* gb = &batch_gate_[b * FFN];
-            const float* ub = &batch_up_[b * FFN];
-            for (uint32_t i = 0; i < FFN; ++i) {
-                const float g = gb[i];
-                gb[i] = (g / (1.0f + std::exp(-g))) * ub[i];
+            if (lw.attn_post_norm) {
+                GgufModel::rms_norm(&batch_proj_out_[b * D], *lw.attn_post_norm, cfg_.rms_eps, D, &batch_proj_out_[b * D]);
             }
-            GgufModel::quantize_q8_0(gb, FFN, &batch_q8_ffn_[b * (FFN / 32)]);
-        }
-        GgufModel::matbatch(*lw.w_down, nullptr, batch_gate_.data(), batch_q8_ffn_.data(), B, batch_proj_out_.data(), threads_);
-        for (size_t b = 0; b < B; ++b) {
             for (uint32_t i = 0; i < D; ++i) batch_h_[b * D + i] += batch_proj_out_[b * D + i];
+        }
+        if (lw.is_moe()) {
+            for (size_t b = 0; b < B; ++b) {
+                model_.forward_moe_residual(l, &batch_h_[b * D], h_norm_.data(), h_q8_.data(),
+                                            router_logits_.data(), gate_buf_.data(), up_buf_.data(),
+                                            ffn_q8_.data(), moe_exp_out_.data(), proj_out_.data(),
+                                            shexp_gate_.data(), shexp_up_.data(), shexp_q8_.data(),
+                                            threads_);
+            }
+        } else {
+            for (size_t b = 0; b < B; ++b) {
+                GgufModel::rms_norm(&batch_h_[b * D], *lw.ffn_norm, cfg_.rms_eps, D, &batch_h_norm_[b * D]);
+                GgufModel::quantize_q8_0(&batch_h_norm_[b * D], D, &batch_q8_d_[b * (D / 32)]);
+            }
+            GgufModel::matbatch(*lw.w_gate, nullptr, batch_h_norm_.data(), batch_q8_d_.data(), B, batch_gate_.data(), threads_);
+            GgufModel::matbatch(*lw.w_up, nullptr, batch_h_norm_.data(), batch_q8_d_.data(), B, batch_up_.data(), threads_);
+            for (size_t b = 0; b < B; ++b) {
+                float* gb = &batch_gate_[b * FFN];
+                const float* ub = &batch_up_[b * FFN];
+                if (cfg_.ffn_geglu) {
+                    for (uint32_t i = 0; i < FFN; ++i) {
+                        const float g = gb[i];
+                        const float t = 0.7978845608028654f * (g + 0.044715f * g * g * g);
+                        gb[i] = 0.5f * g * (1.0f + std::tanh(t)) * ub[i];
+                    }
+                } else {
+                    for (uint32_t i = 0; i < FFN; ++i) {
+                        const float g = gb[i];
+                        gb[i] = (g / (1.0f + std::exp(-g))) * ub[i];
+                    }
+                }
+                GgufModel::quantize_q8_0(gb, FFN, &batch_q8_ffn_[b * (FFN / 32)]);
+            }
+            GgufModel::matbatch(*lw.w_down, nullptr, batch_gate_.data(), batch_q8_ffn_.data(), B, batch_proj_out_.data(), threads_);
+            for (size_t b = 0; b < B; ++b) {
+                if (lw.ffn_post_norm) {
+                    GgufModel::rms_norm(&batch_proj_out_[b * D], *lw.ffn_post_norm, cfg_.rms_eps, D, &batch_proj_out_[b * D]);
+                }
+                for (uint32_t i = 0; i < D; ++i) batch_h_[b * D + i] += batch_proj_out_[b * D + i];
+            }
         }
     }
 
     void cpu_prefill_layer_range(uint32_t l_beg, uint32_t l_end, uint32_t start_pos, size_t B, uint32_t base_hot) {
         if (l_beg >= l_end || B == 0) return;
-        const uint32_t HD = lay_.head_dim;
         for (size_t b = 0; b < B; ++b) {
-            batch_ropes_[b] = GgufModel::make_rope_cache(
-                HD, start_pos + static_cast<uint32_t>(b), cfg_.rope_theta, cfg_.rope_neox);
+            batch_ropes_[b] = GgufModel::make_rope_cache_for_model(
+                cfg_, model_.rope_freqs(), start_pos + static_cast<uint32_t>(b));
         }
         for (uint32_t l = l_beg; l < l_end; ++l) {
             cpu_prefill_layer_single(l, B, base_hot, 0);
@@ -1315,20 +1766,28 @@ private:
     }
     void allocate_workspace() {
         const uint32_t D = cfg_.d_model;
-        const uint32_t FFN = cfg_.ffn_dim;
+        const uint32_t QD = lay_.n_heads * lay_.head_dim;
+        const uint32_t max_ffn = std::max({cfg_.ffn_dim, cfg_.expert_ffn_dim, cfg_.shared_ffn_dim});
         const uint32_t KD = lay_.kv_dim;
 
         h_.resize(D);
         h_norm_.resize(D);
-        q_.resize(D);
+        q_.resize(QD);
         k_.resize(KD);
         v_.resize(KD);
-        attn_out_.resize(D);
+        attn_out_.resize(QD);
         proj_out_.resize(D);
-        gate_buf_.resize(FFN);
-        up_buf_.resize(FFN);
-        h_q8_.resize(D / 32);
-        ffn_q8_.resize(FFN / 32);
+        gate_buf_.resize(max_ffn);
+        up_buf_.resize(max_ffn);
+        h_q8_.resize(std::max({D, QD, lay_.n_heads * std::max(lay_.head_dim, cfg_.v_head_dim)}) / 32);
+        ffn_q8_.resize(max_ffn / 32);
+        if (cfg_.n_experts > 0) {
+            router_logits_.resize(cfg_.n_experts);
+            moe_exp_out_.resize(D);
+            shexp_gate_.resize(cfg_.shared_ffn_dim);
+            shexp_up_.resize(cfg_.shared_ffn_dim);
+            shexp_q8_.resize(cfg_.shared_ffn_dim / 32);
+        }
 
         tmp_idx_.resize(1, lay_);
         stage_idx_.resize(cfg_.n_layers, lay_);
@@ -1386,6 +1845,7 @@ private:
             }
 
             const size_t head_off = hot_head_tok_ * KD;
+            const uint32_t page_pos0 = static_cast<uint32_t>(cur_pos_ - n_hot_tok());
             for (uint32_t l = 0; l < cfg_.n_layers; ++l) {
                 pack_tokens_to_4k_page(lay_, hot_k_[l].data() + head_off,
                                        hot_v_[l].data() + head_off,
@@ -1412,6 +1872,7 @@ private:
                 std::memcpy(&cold_index_[l].scale_v[cid * NKH],
                             &stage_idx_.scale_v[static_cast<size_t>(l) * NKH],
                             NKH * sizeof(float));
+                cold_index_[l].page_start_pos[cid] = page_pos0;
                 std::memcpy(&cold_index_[l].k_minmax[cid * MM_STRIDE],
                             &stage_idx_.k_minmax[static_cast<size_t>(l) * MM_STRIDE],
                             MM_STRIDE * sizeof(int8_t));
@@ -1509,10 +1970,16 @@ private:
     std::vector<float> up_buf_;
     std::vector<BlockQ8_0> h_q8_;
     std::vector<BlockQ8_0> ffn_q8_;
+    std::vector<float> router_logits_;
+    std::vector<float> moe_exp_out_;
+    std::vector<float> shexp_gate_;
+    std::vector<float> shexp_up_;
+    std::vector<BlockQ8_0> shexp_q8_;
 
     MetalLlmBackend metal_;
     std::vector<float> gathered_sk_;
     std::vector<float> gathered_sv_;
+    std::vector<uint32_t> gathered_cold_pos_;
 
     size_t prefill_batch_cap_ = 0;
     std::vector<float> batch_h_;
@@ -1525,10 +1992,19 @@ private:
     std::vector<float> batch_gate_;
     std::vector<float> batch_up_;
     std::vector<BlockQ8_0> batch_q8_d_;
+    std::vector<BlockQ8_0> batch_q8_wo_;
     std::vector<BlockQ8_0> batch_q8_ffn_;
     std::vector<RopeCache> batch_ropes_;
     std::vector<uint32_t> batch_pred_last_;
     std::vector<uint32_t> batch_pred_first_;
+    std::vector<float> mla_q_all_;
+    std::vector<float> mla_q_lat_;
+    std::vector<BlockQ8_0> mla_q_lat_q8_;
+    std::vector<float> mla_kv_a_;
+    std::vector<float> mla_c_kv_pad_;
+    std::vector<float> mla_k_pe_pad_;
+    std::vector<float> mla_out_;
+    std::vector<BlockQ8_0> mla_out_q8_;
 
     size_t cur_pos_ = 0;
     size_t cold_pages_ = 0;

@@ -67,6 +67,16 @@ inline std::vector<ModelCatalogEntry> builtin_model_catalog() {
          "https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF/resolve/main/Llama-3.2-3B-Instruct-Q4_K_M.gguf"},
         {"llama3.2:latest", "Llama-3.2-3B-Instruct-Q4_K_M.gguf",
          "https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF/resolve/main/Llama-3.2-3B-Instruct-Q4_K_M.gguf"},
+        {"qwen3:4b", "Qwen3-4B-Q4_0.gguf",
+         "https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_0.gguf"},
+        {"qwen3:8b", "Qwen3-8B-Q4_K_M.gguf",
+         "https://huggingface.co/Qwen/Qwen3-8B-GGUF/resolve/main/Qwen3-8B-Q4_K_M.gguf"},
+        {"qwen3:30b-a3b", "Qwen3-30B-A3B-Q4_K_M.gguf",
+         "https://huggingface.co/Qwen/Qwen3-30B-A3B-GGUF/resolve/main/Qwen3-30B-A3B-Q4_K_M.gguf"},
+        {"mixtral:8x7b", "mixtral-8x7b-instruct-v0.1.Q4_K_M.gguf",
+         "https://huggingface.co/TheBloke/Mixtral-8x7B-Instruct-v0.1-GGUF/resolve/main/mixtral-8x7b-instruct-v0.1.Q4_K_M.gguf"},
+        {"gemma3:4b", "gemma-3-4b-it-q4_0.gguf",
+         "https://huggingface.co/google/gemma-3-4b-it-qat-q4_0-gguf/resolve/main/gemma-3-4b-it-q4_0.gguf"},
     };
 }
 

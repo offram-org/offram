@@ -5,6 +5,6 @@ namespace offram {
 inline constexpr const char* kEditionName = "Community";
 inline constexpr int kMaxServerConcurrency = 1;
 inline constexpr const char* kBrandName = "OffRAM";
-inline constexpr const char* kBrandUrl = "https://offram.org";
-inline constexpr const char* kVersion = "0.1.0";
+inline constexpr const char* kBrandUrl = "https://offram.io";
+inline constexpr const char* kVersion = "0.3.0";
 } // namespace offram

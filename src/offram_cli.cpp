@@ -150,6 +150,7 @@ void print_run_help() {
         "  -m, --model <spec>         Model alias, filename, or .gguf path\n"
         "  -hf, --hf-repo <repo>      Hugging Face repo[:quant] (normalized to hf://...)\n"
         "  -p, --prompt <text>        Prompt text for one-shot (or initial -i) generation\n"
+        "  --raw, --raw-prompt        Send -p prompt without chat template wrapping\n"
         "  -f, --file <path>          Read prompt text from file\n"
         "  -sys, --system <text>      System prompt (alias: --system-prompt)\n"
         "  -c, --ctx <N>              Maximum context length in tokens (alias: --ctx-size)\n"
@@ -203,6 +204,23 @@ const char* require_arg(int argc, char** argv, int& idx, const std::string& flag
         throw std::invalid_argument("Missing value for flag: " + flag);
     }
     return argv[++idx];
+}
+
+// Pro-only flags fail with a clear pointer instead of "Unknown flag".
+bool reject_pro_only_flag(int argc, char** argv, int& idx, const std::string& flag) {
+    if (flag == "--reasoning") {
+        throw std::invalid_argument("--reasoning (reasoning KV compression) is available in OffRAM Pro (" +
+                                    std::string(kBrandUrl) + ")");
+    }
+    if (flag == "-np" || flag == "--parallel") {
+        const std::string val = require_arg(argc, argv, idx, flag);
+        if (val != "1") {
+            throw std::invalid_argument(flag + " " + val + ": OffRAM Community serves one request at a time; "
+                                        "continuous batching is available in OffRAM Pro (" + std::string(kBrandUrl) + ")");
+        }
+        return true;
+    }
+    return false;
 }
 
 size_t parse_size_arg(const char* val_str, const std::string& flag) {
@@ -771,6 +789,8 @@ const char* chat_template_name(ChatTemplateKind k) {
     switch (k) {
         case ChatTemplateKind::CHATML: return "chatml";
         case ChatTemplateKind::LLAMA3: return "llama3";
+        case ChatTemplateKind::GEMMA: return "gemma";
+        case ChatTemplateKind::MISTRAL: return "mistral";
         case ChatTemplateKind::GENERIC: return "generic";
     }
     return "generic";
@@ -1553,6 +1573,7 @@ int cmd_run_args(int start_idx, int argc, char** argv) {
     bool has_prompt = false;
     std::string system_prompt;
     bool force_interactive = false;
+    bool raw_prompt = false;
     bool verbose = false;
     bool has_n_predict = false;
     int n_predict = 512;
@@ -1608,6 +1629,8 @@ int cmd_run_args(int start_idx, int argc, char** argv) {
             }
         } else if (a == "-i" || a == "--interactive" || a == "-cnv" || a == "--conversation") {
             force_interactive = true;
+        } else if (a == "--raw" || a == "--raw-prompt") {
+            raw_prompt = true;
         } else if (a == "--verbose") {
             verbose = true;
         } else if (try_parse_storage_cli_flag(i, argc, argv, a, opts, storage_flags)) {
@@ -1625,6 +1648,8 @@ int cmd_run_args(int start_idx, int argc, char** argv) {
             std::fprintf(stderr, "Note: %s is accepted for compatibility only and ignored (OffRAM uses its built-in attention kernel).\n", a.c_str());
         } else if (a == "--jinja" || a == "--color") {
             // Accepted llama.cpp compatibility flags.
+        } else if (reject_pro_only_flag(argc, argv, i, a)) {
+            // -np 1 accepted for llama.cpp compatibility.
         } else if (!a.empty() && a[0] == '-') {
             throw std::invalid_argument("Unknown flag for run: " + a);
         } else if (model_spec.empty()) {
@@ -1694,7 +1719,10 @@ int cmd_run_args(int start_idx, int argc, char** argv) {
     };
 
     if (has_prompt && !force_interactive) {
-        history.push_back(ChatMessage{"user", prompt});
+        if (raw_prompt && !system_prompt.empty()) {
+            throw std::invalid_argument("--raw cannot be combined with --system");
+        }
+        history.push_back(ChatMessage{raw_prompt ? "__offram_raw_prompt__" : "user", prompt});
         const ChatCompletionResult res = session->generate_turn(
             history,
             sp,
@@ -2033,6 +2061,8 @@ int cmd_serve(int argc, char** argv) {
             std::fprintf(stderr, "Note: %s is accepted for compatibility only and ignored (OffRAM uses its built-in attention kernel).\n", a.c_str());
         } else if (a == "--jinja") {
             // Accepted llama.cpp compatibility flag.
+        } else if (reject_pro_only_flag(argc, argv, i, a)) {
+            // -np 1 accepted for llama.cpp compatibility.
         } else if (!a.empty() && a[0] == '-') {
             throw std::invalid_argument("Unknown flag for serve: " + a);
         } else if (model_spec.empty()) {

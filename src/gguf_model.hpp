@@ -3,6 +3,7 @@
 #include "offram_parallel.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <random>
@@ -22,21 +23,47 @@ enum class GgmlType : uint32_t {
     Q5_0    = 6,
     Q5_1    = 7,
     Q8_0    = 8,
+    Q2_K    = 10,
     Q3_K    = 11,
     Q4_K    = 12,
     Q5_K    = 13,
     Q6_K    = 14,
+    IQ2_XXS = 16,
+    IQ2_XS  = 17,
+    IQ3_XXS = 18,
     IQ4_NL  = 20,
+    IQ3_S   = 21,
     IQ4_XS  = 23,
+    BF16    = 30,
+    MXFP4   = 39,
 };
 
 struct TensorView {
     std::string name;
     GgmlType type = GgmlType::F32;
     uint64_t ne0 = 1; // Innermost contiguous dimension (in_features)
-    uint64_t ne1 = 1; // Outer dimension (out_features)
+    uint64_t ne1 = 1; // Outer dimension (out_features per expert if ne2 > 1)
+    uint64_t ne2 = 1; // Expert count for 3D stacked MoE tensors
+    uint64_t ne3 = 1;
     const void* data = nullptr;
     size_t byte_size = 0;
+
+    TensorView() = default;
+    TensorView(std::string n, GgmlType t, uint64_t d0, uint64_t d1,
+               const void* ptr, size_t bytes)
+        : name(std::move(n)), type(t), ne0(d0), ne1(d1), ne2(1), ne3(1),
+          data(ptr), byte_size(bytes) {}
+    TensorView(std::string n, GgmlType t, uint64_t d0, uint64_t d1,
+               uint64_t d2, uint64_t d3, const void* ptr, size_t bytes)
+        : name(std::move(n)), type(t), ne0(d0), ne1(d1), ne2(d2), ne3(d3),
+          data(ptr), byte_size(bytes) {}
+
+    TensorView slice_2d(uint64_t idx2, size_t row_bytes) const {
+        const size_t expert_bytes = static_cast<size_t>(ne1) * row_bytes;
+        return TensorView(name, type, ne0, ne1, 1, 1,
+                          static_cast<const uint8_t*>(data) + idx2 * expert_bytes,
+                          expert_bytes);
+    }
 };
 
 struct ModelConfig {
@@ -52,10 +79,65 @@ struct ModelConfig {
     uint32_t n_heads = 0;
     uint32_t n_kv_heads = 0;
     uint32_t head_dim = 0;
+    uint32_t q_dim = 0;
+    uint32_t kv_dim = 0;
     uint32_t vocab_size = 0;
     float rms_eps = 1e-6f;
     float rope_theta = 10000.0f;
     bool rope_neox = true; // true: half-split [i, i+half]; false: adjacent pairs [2*i, 2*i+1]
+    uint32_t rope_dim = 0; // <arch>.rope.dimension_count (defaults to head_dim)
+    float rope_freq_scale = 1.0f;
+    float rope_attn_factor = 1.0f;
+    uint32_t rope_orig_ctx = 0;
+    std::string rope_scaling_type; // "", "none", "linear", "yarn", "llama3"
+    float yarn_beta_fast = 32.0f;
+    float yarn_beta_slow = 1.0f;
+    float yarn_ext_factor = -1.0f;
+    float yarn_log_mul = 0.0f;
+    uint32_t sliding_window = 0;
+    float embd_scale = 1.0f;
+    bool ffn_geglu = false;
+    float attn_logit_softcap = 0.0f;
+    float final_logit_softcap = 0.0f;
+    // MoE parameters (0 when purely dense)
+    uint32_t n_experts = 0;
+    uint32_t n_experts_used = 0;
+    uint32_t expert_ffn_dim = 0;
+    uint32_t n_shared_experts = 0;
+    uint32_t shared_ffn_dim = 0;
+    uint32_t expert_gating_func = 1; // 1 = softmax, 2 = sigmoid
+    bool expert_weights_norm = false;
+    float expert_weights_scale = 1.0f;
+    // DeepSeek MLA parameters (active when kv_lora_rank > 0)
+    uint32_t kv_lora_rank = 0;
+    uint32_t q_lora_rank = 0;
+    uint32_t qk_nope_head_dim = 0;
+    uint32_t qk_rope_head_dim = 0;
+    uint32_t v_head_dim = 0;
+    uint32_t leading_dense_block_count = 0;
+
+    bool is_mla() const { return kv_lora_rank > 0; }
+
+    bool layer_uses_swa(uint32_t l) const {
+        if (sliding_window == 0) return false;
+        if (arch == "gemma2") return (l % 2u) == 0u;
+        if (arch == "gemma3" || arch == "gemma3n") return ((l + 1u) % 6u) != 0u;
+        return true;
+    }
+
+    float effective_rope_mscale() const {
+        const bool use_yarn = (rope_scaling_type == "yarn" && rope_orig_ctx > 0 &&
+                               rope_theta > 1.0f &&
+                               rope_freq_scale > 0.0f && rope_freq_scale < 1.0f);
+        float mscale = rope_attn_factor;
+        if (use_yarn) {
+            const float scale = 1.0f / rope_freq_scale;
+            const float ext = (yarn_ext_factor >= 0.0f) ? yarn_ext_factor : 1.0f;
+            const float log_mul = (yarn_log_mul != 0.0f) ? yarn_log_mul : 0.1f;
+            mscale *= (1.0f + log_mul * std::log(scale)) * ext + (1.0f - ext);
+        }
+        return mscale;
+    }
 };
 
 struct GgufSummary {
@@ -76,6 +158,8 @@ struct ChatMessage {
 enum class ChatTemplateKind {
     CHATML,
     LLAMA3,
+    GEMMA,
+    MISTRAL,
     GENERIC,
 };
 
@@ -182,6 +266,9 @@ private:
 
 struct LayerWeights {
     const TensorView* attn_norm = nullptr;
+    const TensorView* attn_q_norm = nullptr;
+    const TensorView* attn_k_norm = nullptr;
+    const TensorView* attn_post_norm = nullptr;
     const TensorView* wq = nullptr;
     const TensorView* bq = nullptr;
     const TensorView* wk = nullptr;
@@ -189,10 +276,35 @@ struct LayerWeights {
     const TensorView* wv = nullptr;
     const TensorView* bv = nullptr;
     const TensorView* wo = nullptr;
+    // DeepSeek MLA weights (active when attn_kv_a_mqa != nullptr)
+    const TensorView* attn_q_a = nullptr;
+    const TensorView* attn_q_a_norm = nullptr;
+    const TensorView* attn_q_b = nullptr;
+    const TensorView* attn_kv_a_mqa = nullptr;
+    const TensorView* attn_kv_a_norm = nullptr;
+    const TensorView* attn_kv_b = nullptr;
+    const TensorView* attn_k_b = nullptr;
+    const TensorView* attn_v_b = nullptr;
     const TensorView* ffn_norm = nullptr;
+    const TensorView* ffn_post_norm = nullptr;
     const TensorView* w_gate = nullptr;
     const TensorView* w_up = nullptr;
     const TensorView* w_down = nullptr;
+    // MoE router & experts (active when ffn_gate_inp != nullptr)
+    const TensorView* ffn_gate_inp = nullptr;
+    const TensorView* ffn_gate_inp_b = nullptr;
+    const TensorView* ffn_gate_exps = nullptr;
+    const TensorView* ffn_up_exps = nullptr;
+    const TensorView* ffn_down_exps = nullptr;
+    std::vector<const TensorView*> ffn_gate_split;
+    std::vector<const TensorView*> ffn_up_split;
+    std::vector<const TensorView*> ffn_down_split;
+    const TensorView* ffn_gate_shexp = nullptr;
+    const TensorView* ffn_up_shexp = nullptr;
+    const TensorView* ffn_down_shexp = nullptr;
+    const TensorView* ffn_gate_inp_shexp = nullptr;
+
+    bool is_moe() const { return ffn_gate_inp != nullptr; }
 };
 
 // Pre-quantized Q8_0 activation block with split 16-element sums for fast AVX2 Q4_0, Q8_0, and Q6_K kernels
@@ -238,6 +350,10 @@ public:
     void init_synthetic_for_test(const ModelConfig& cfg,
                                  std::unordered_map<std::string, TensorView> tensors) {
         cfg_ = cfg;
+        if (cfg_.head_dim == 0 && cfg_.n_heads > 0) cfg_.head_dim = cfg_.d_model / cfg_.n_heads;
+        if (cfg_.q_dim == 0) cfg_.q_dim = cfg_.n_heads * cfg_.head_dim;
+        if (cfg_.kv_dim == 0) cfg_.kv_dim = cfg_.n_kv_heads * cfg_.head_dim;
+        if (cfg_.rope_dim == 0) cfg_.rope_dim = cfg_.head_dim;
         tensors_ = std::move(tensors);
         auto get_opt = [&](const std::string& name) -> const TensorView* {
             auto it = tensors_.find(name);
@@ -247,17 +363,48 @@ public:
         output_norm_ = get_opt("output_norm.weight");
         output_head_ = get_opt("output.weight");
         if (!output_head_) output_head_ = token_embd_;
+        rope_freqs_ = get_opt("rope_freqs.weight");
         real_vocab_size_ = vocab_.empty() ? static_cast<size_t>(cfg_.vocab_size) : vocab_.size();
-        layers_.resize(cfg_.n_layers);
+        layers_.assign(cfg_.n_layers, LayerWeights{});
         for (uint32_t l = 0; l < cfg_.n_layers; ++l) {
             const std::string p = "blk." + std::to_string(l) + ".";
-            layers_[l] = LayerWeights{
-                get_opt(p + "attn_norm.weight"), get_opt(p + "attn_q.weight"), get_opt(p + "attn_q.bias"),
-                get_opt(p + "attn_k.weight"),    get_opt(p + "attn_k.bias"), get_opt(p + "attn_v.weight"),
-                get_opt(p + "attn_v.bias"),    get_opt(p + "attn_output.weight"),
-                get_opt(p + "ffn_norm.weight"),  get_opt(p + "ffn_gate.weight"),
-                get_opt(p + "ffn_up.weight"),    get_opt(p + "ffn_down.weight")
-            };
+            LayerWeights& lw = layers_[l];
+            lw.attn_norm = get_opt(p + "attn_norm.weight");
+            lw.attn_q_norm = get_opt(p + "attn_q_norm.weight");
+            lw.attn_k_norm = get_opt(p + "attn_k_norm.weight");
+            lw.attn_post_norm = get_opt(p + "post_attention_norm.weight");
+            if (!lw.attn_post_norm) lw.attn_post_norm = get_opt(p + "attn_post_norm.weight");
+            lw.wq = get_opt(p + "attn_q.weight");
+            lw.bq = get_opt(p + "attn_q.bias");
+            lw.wk = get_opt(p + "attn_k.weight");
+            lw.bk = get_opt(p + "attn_k.bias");
+            lw.wv = get_opt(p + "attn_v.weight");
+            lw.bv = get_opt(p + "attn_v.bias");
+            lw.wo = get_opt(p + "attn_output.weight");
+            lw.attn_q_a = get_opt(p + "attn_q_a.weight");
+            lw.attn_q_a_norm = get_opt(p + "attn_q_a_norm.weight");
+            lw.attn_q_b = get_opt(p + "attn_q_b.weight");
+            lw.attn_kv_a_mqa = get_opt(p + "attn_kv_a_mqa.weight");
+            lw.attn_kv_a_norm = get_opt(p + "attn_kv_a_norm.weight");
+            lw.attn_kv_b = get_opt(p + "attn_kv_b.weight");
+            lw.attn_k_b = get_opt(p + "attn_k_b.weight");
+            lw.attn_v_b = get_opt(p + "attn_v_b.weight");
+            lw.ffn_norm = get_opt(p + "ffn_norm.weight");
+            lw.ffn_post_norm = get_opt(p + "post_ffw_norm.weight");
+            if (!lw.ffn_post_norm) lw.ffn_post_norm = get_opt(p + "ffn_post_norm.weight");
+            lw.w_gate = get_opt(p + "ffn_gate.weight");
+            lw.w_up = get_opt(p + "ffn_up.weight");
+            lw.w_down = get_opt(p + "ffn_down.weight");
+            lw.ffn_gate_inp = get_opt(p + "ffn_gate_inp.weight");
+            lw.ffn_gate_inp_b = get_opt(p + "ffn_gate_inp.bias");
+            if (!lw.ffn_gate_inp_b) lw.ffn_gate_inp_b = get_opt(p + "exp_probs_b.bias");
+            lw.ffn_gate_exps = get_opt(p + "ffn_gate_exps.weight");
+            lw.ffn_up_exps = get_opt(p + "ffn_up_exps.weight");
+            lw.ffn_down_exps = get_opt(p + "ffn_down_exps.weight");
+            lw.ffn_gate_shexp = get_opt(p + "ffn_gate_shexp.weight");
+            lw.ffn_up_shexp = get_opt(p + "ffn_up_shexp.weight");
+            lw.ffn_down_shexp = get_opt(p + "ffn_down_shexp.weight");
+            lw.ffn_gate_inp_shexp = get_opt(p + "ffn_gate_inp_shexp.weight");
         }
     }
 
@@ -267,6 +414,7 @@ public:
     const TensorView* token_embd() const { return token_embd_; }
     const TensorView* output_norm() const { return output_norm_; }
     const TensorView* output_head() const { return output_head_; }
+    const TensorView* rope_freqs() const { return rope_freqs_; }
     const void* mapped_base() const { return mmap_ptr_; }
     size_t mapped_size() const { return mmap_size_; }
 
@@ -302,17 +450,31 @@ public:
                          const float* x_batch_f32, const BlockQ8_0* x_batch_q8,
                          size_t batch_size, float* y_batch_out, int num_threads);
 
+    static size_t tensor_row_bytes(GgmlType type, uint64_t ne0);
     static void rms_norm(const float* x, const TensorView& weight, float eps, size_t n, float* y);
+    static void apply_qk_norm(float* x, const TensorView* weight, float eps, uint32_t n_heads, uint32_t head_dim);
 
     static RopeCache make_rope_cache(uint32_t head_dim, uint32_t pos, float theta, bool neox);
+    static RopeCache make_rope_cache_for_model(const ModelConfig& cfg, const TensorView* rope_freqs, uint32_t pos);
     static void apply_rope_cached(float* v, uint32_t n_heads, uint32_t head_dim, const RopeCache& rc);
     static void apply_rope(float* v, uint32_t n_heads, uint32_t head_dim, uint32_t pos, float theta, bool neox);
 
-    // Shared SwiGLU FFN + Residual block: h += W_down * (SiLU(W_gate * Norm(h)) * (W_up * Norm(h)))
+    // Shared SwiGLU/GEGLU FFN + Residual block: h += PostNorm(W_down * (Act(W_gate * Norm(h)) * (W_up * Norm(h))))
     void forward_ffn_residual(uint32_t layer_idx, float* h_inout,
                               float* scratch_norm, BlockQ8_0* scratch_q8,
                               float* scratch_gate, float* scratch_up,
                               BlockQ8_0* scratch_ffn_q8, float* scratch_proj,
+                              int num_threads) const;
+
+    // Shared MoE FFN + Residual block (routed experts + optional shared experts + optional post-norm)
+    void forward_moe_residual(uint32_t layer_idx, float* h_inout,
+                              float* scratch_norm, BlockQ8_0* scratch_q8,
+                              float* router_logits,
+                              float* scratch_gate, float* scratch_up,
+                              BlockQ8_0* scratch_ffn_q8,
+                              float* scratch_exp_out, float* scratch_proj,
+                              float* shexp_gate, float* shexp_up,
+                              BlockQ8_0* shexp_q8,
                               int num_threads) const;
 
 private:
@@ -334,6 +496,7 @@ private:
     const TensorView* token_embd_ = nullptr;
     const TensorView* output_norm_ = nullptr;
     const TensorView* output_head_ = nullptr;
+    const TensorView* rope_freqs_ = nullptr;
 
     std::vector<std::string> vocab_;
     std::vector<std::string> special_tokens_;

@@ -24,7 +24,7 @@ offram doctor
 
 ## 2. Models (`pull`, `list`, `show`, `rm`)
 
-Built-in aliases: `qwen2.5` (`:0.5b`, `:1.5b`, `:3b`, `:7b`), `qwen2.5-coder` (`:7b`), `llama3.2` (`:1b`, `:3b`). You can also pass `hf://org/repo/path/file.gguf` or direct `https://...gguf` URLs.
+Built-in aliases: `qwen3` (`:4b`, `:8b`, `:30b-a3b`), `mixtral:8x7b`, `gemma3:4b`, `qwen2.5` (`:0.5b`, `:1.5b`, `:3b`, `:7b`), `qwen2.5-coder` (`:7b`), `llama3.2` (`:1b`, `:3b`). You can also pass `hf://org/repo/path/file.gguf` or direct `https://...gguf` URLs. Supported architectures and quantizations: see [README](README.md#supported-models).
 
 ```bash
 offram pull qwen2.5:3b           # downloads to ~/.offram/models/ (--local -> ./models/)
@@ -46,6 +46,7 @@ offram -m qwen2.5:3b -p "Name the capital of France in one word." -n 32 --temp 0
 
 # Pipe from stdin
 echo "Explain io_uring in 3 short bullet points." | offram run qwen2.5:3b
+offram run --raw qwen2.5:3b "The capital of France is"   # no chat template
 ```
 
 REPL commands: `/?` / `/help`, `"""` multiline blocks, `Ctrl+C` (cancel active turn without exiting), `/set system|temperature|num_ctx|verbose`, `/show`, `/stats`, `/clear`, `/bye` (`/exit`, `/quit`, `Ctrl+D`).
@@ -112,4 +113,4 @@ Clients send `Authorization: Bearer <key>` or `x-api-key: <key>`. `GET /health` 
 
 ---
 
-Need concurrent multi-user serving, low-RAM deep reasoning, instant warm-start across sessions, commercial licensing, and support? Check out **OffRAM Pro** at **[https://offram.org](https://offram.org)**.
+Need continuous batching for multi-agent serving, reasoning KV compression, verifiable inference, a commercial license, or support? See **OffRAM Pro** at **[https://offram.io](https://offram.io)**.

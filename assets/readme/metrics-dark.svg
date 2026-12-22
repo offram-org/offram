@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 132" width="960" height="132" role="img" aria-label="OffRAM 32K KV paging resource metrics">
+  <rect width="960" height="132" rx="12" fill="#0B0F10" stroke="#26282E" stroke-width="1"/>
+  <g font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">
+    <text x="32" y="34" font-size="11" letter-spacing="1.2" fill="#A0A3AA">KV RAM REDUCTION (32K)</text>
+    <text x="32" y="80" font-size="38" font-weight="700" fill="#FF3B00">-93.3%</text>
+    <text x="32" y="106" font-size="12" fill="#A0A3AA">76.9 MiB vs 1,152 MiB FP16</text>
+  </g>
+  <line x1="252" y1="24" x2="252" y2="108" stroke="#26282E" stroke-width="1"/>
+  <g font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">
+    <text x="276" y="34" font-size="11" letter-spacing="1.2" fill="#A0A3AA">VS OS MMAP (32K DECODE)</text>
+    <text x="276" y="80" font-size="38" font-weight="700" fill="#F5F4F0">11.37x</text>
+    <text x="276" y="106" font-size="12" fill="#A0A3AA">48.1 ms vs 546.7 ms/token</text>
+  </g>
+  <line x1="504" y1="24" x2="504" y2="108" stroke="#26282E" stroke-width="1"/>
+  <g font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">
+    <text x="528" y="34" font-size="11" letter-spacing="1.2" fill="#A0A3AA">NVME IO STALL</text>
+    <text x="528" y="80" font-size="38" font-weight="700" fill="#22C55E">0.05%</text>
+    <text x="528" y="106" font-size="12" fill="#A0A3AA">2-layer lookahead DMA</text>
+  </g>
+  <line x1="726" y1="24" x2="726" y2="108" stroke="#26282E" stroke-width="1"/>
+  <g font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">
+    <text x="750" y="34" font-size="11" letter-spacing="1.2" fill="#A0A3AA">RUNTIME DEPS</text>
+    <text x="750" y="80" font-size="38" font-weight="700" fill="#F5F4F0">0</text>
+    <text x="750" y="106" font-size="12" fill="#A0A3AA">Pure C++20 · AGPL-3.0</text>
+  </g>
+</svg>

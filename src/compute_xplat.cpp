@@ -1,4 +1,4 @@
-#if !defined(__APPLE__)
+#if !defined(__APPLE__) || defined(OFFRAM_NO_METAL)
 
 #include "gpu_backend.hpp"
 #include "io_backend.hpp"
@@ -276,4 +276,4 @@ std::unique_ptr<GpuDecodeWorkload> GpuDecodeWorkload::create(size_t max_two_laye
 
 } // namespace offram
 
-#endif // !defined(__APPLE__)
+#endif // !defined(__APPLE__) || defined(OFFRAM_NO_METAL)

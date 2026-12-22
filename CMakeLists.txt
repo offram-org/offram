@@ -107,6 +107,19 @@ elseif(WIN32)
     target_link_libraries(offram PRIVATE ws2_32)
 endif()
 
+add_executable(offram-probe src/main.cpp src/compute_xplat.cpp)
+target_link_libraries(offram-probe PRIVATE offram_core)
+if(APPLE)
+    target_sources(offram-probe PRIVATE src/gpu_metal.mm)
+    target_link_libraries(offram-probe PRIVATE "-framework Metal" "-framework Foundation")
+endif()
+
+add_executable(offram-predict src/bench_predictor.cpp src/gguf_model.cpp)
+target_link_libraries(offram-predict PRIVATE offram_core)
+
+add_executable(offram-bench src/bench_pipeline.cpp src/gguf_model.cpp)
+target_link_libraries(offram-bench PRIVATE offram_core)
+
 add_executable(offram-test src/unit_tests.cpp src/offram_http.cpp src/gguf_model.cpp)
 target_link_libraries(offram-test PRIVATE offram_core)
 if(WIN32)

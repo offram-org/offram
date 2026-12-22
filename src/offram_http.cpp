@@ -1372,7 +1372,7 @@ void handle_openai_completion(NativeSocket cs,
     }
 
     if (verifiable) {
-        send_json_error(cs, 400, "Verifiable execution is available in OffRAM Pro (https://offram.org)", cors_origin);
+        send_json_error(cs, 400, "Verifiable execution is available in OffRAM Pro (https://offram.io)", cors_origin);
         return;
     }
 
@@ -1684,7 +1684,7 @@ void handle_ollama_generation(NativeSocket cs,
     }
 
     if (verifiable) {
-        send_json_error(cs, 400, "Verifiable execution is available in OffRAM Pro (https://offram.org)", cors_origin);
+        send_json_error(cs, 400, "Verifiable execution is available in OffRAM Pro (https://offram.io)", cors_origin);
         return;
     }
 
@@ -2110,7 +2110,7 @@ void handle_anthropic_messages(NativeSocket cs,
         verifiable = v->as_bool(false);
     }
     if (verifiable) {
-        send_anthropic_error(cs, 400, "Verifiable execution is available in OffRAM Pro (https://offram.org)", cors_origin);
+        send_anthropic_error(cs, 400, "Verifiable execution is available in OffRAM Pro (https://offram.io)", cors_origin);
         return;
     }
 

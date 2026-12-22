@@ -24,7 +24,7 @@ offram doctor
 
 ## 2. Модели (`pull`, `list`, `show`, `rm`)
 
-Встроенные алиасы: `qwen2.5` (`:0.5b`, `:1.5b`, `:3b`, `:7b`), `qwen2.5-coder` (`:7b`), `llama3.2` (`:1b`, `:3b`). Также поддерживаются `hf://org/repo/path/file.gguf` и прямые `https://...gguf`.
+Встроенные алиасы: `qwen3` (`:4b`, `:8b`, `:30b-a3b`), `mixtral:8x7b`, `gemma3:4b`, `qwen2.5` (`:0.5b`, `:1.5b`, `:3b`, `:7b`), `qwen2.5-coder` (`:7b`), `llama3.2` (`:1b`, `:3b`). Также можно передать `hf://org/repo/path/file.gguf` или прямую ссылку `https://...gguf`. Поддерживаемые архитектуры и квантизации: см. [README](README.ru.md#поддерживаемые-модели).
 
 ```bash
 offram pull qwen2.5:3b           # сохраняет в ~/.offram/models/ (--local -> ./models/)
@@ -46,6 +46,7 @@ offram -m qwen2.5:3b -p "Назови столицу Франции одним �
 
 # Через pipe
 echo "Объясни io_uring в 3 коротких пунктах." | offram run qwen2.5:3b
+offram run --raw qwen2.5:3b "Столица Франции это"   # без чат-шаблона
 ```
 
 Команды REPL: `/?` / `/help`, многострочные блоки `"""`, `Ctrl+C` (прерывает ответ без выхода), `/set system|temperature|num_ctx|verbose`, `/show`, `/stats`, `/clear`, `/bye` (`/exit`, `/quit`, `Ctrl+D`).
@@ -112,4 +113,4 @@ offram serve -m qwen2.5:3b --host 0.0.0.0 --api-key-file ~/.offram/api.key
 
 ---
 
-Нужны параллельный многопользовательский инференс, глубокие рассуждения при минимуме RAM, мгновенный старт на повторяющемся контексте, коммерческая лицензия и поддержка? Подробнее об **OffRAM Pro**: **[https://offram.org](https://offram.org)**.
+Нужны continuous batching для мультиагентов, сжатие KV для рассуждений, проверяемый инференс, коммерческая лицензия или поддержка? Смотрите **OffRAM Pro** на **[https://offram.io](https://offram.io)**.

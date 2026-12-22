@@ -1,4 +1,4 @@
-#ifdef __APPLE__
+#if defined(__APPLE__) && !defined(OFFRAM_NO_METAL)
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>

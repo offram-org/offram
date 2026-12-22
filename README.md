@@ -2,55 +2,63 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/logos/full-horizontal/logo-full-horizontal-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="assets/logos/full-horizontal/logo-full-horizontal-light.svg">
-    <img alt="OffRAM" src="assets/logos/full-horizontal/logo-full-horizontal-light.svg" width="340">
+    <img alt="OffRAM" src="assets/logos/full-horizontal/logo-full-horizontal-light.svg" width="360">
   </picture>
 </p>
 
 <p align="center">
-  <strong>English</strong> · <a href="README.ru.md">Русский</a>
+  <strong>Long-context local LLM inference on ordinary laptops and workstations.</strong><br>
+  Zero external dependencies · Direct <code>4 KiB</code> NVMe KV-cache paging · OpenAI / Anthropic / Ollama APIs
 </p>
 
-# OffRAM (`https://offram.org`)
+<p align="center">
+  <a href="https://github.com/offram-org/offram/releases"><img alt="Release v0.3.0" src="https://img.shields.io/badge/release-v0.3.0-FF3B00?style=flat-square&labelColor=0B0F10"></a>
+  <a href="LICENSE"><img alt="License AGPL-3.0" src="https://img.shields.io/badge/license-AGPL--3.0-16181D?style=flat-square&labelColor=0B0F10"></a>
+  <img alt="C++20" src="https://img.shields.io/badge/C%2B%2B-20-16181D?style=flat-square&labelColor=0B0F10">
+  <img alt="Platforms" src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-16181D?style=flat-square&labelColor=0B0F10">
+  <a href="https://offram.io"><img alt="Website offram.io" src="https://img.shields.io/badge/web-offram.io-FF3B00?style=flat-square&labelColor=0B0F10"></a>
+</p>
 
-**Run long-context local LLMs on everyday laptops and workstations — zero external dependencies, direct NVMe KV-cache paging, and OpenAI / Anthropic / Ollama compatible APIs.**
+<p align="center">
+  <strong>English</strong> · <a href="README.ru.md">Русский</a> · <a href="QUICKSTART.md">Quick Start</a> · <a href="docs/ARCHITECTURE.md">Architecture</a> · <a href="https://offram.io">offram.io</a>
+</p>
 
-OffRAM Community is a standalone C++20 inference runtime powered by **2-layer lookahead `4 KiB` direct NVMe KV-cache paging**. When your conversation or document context grows past free RAM or VRAM, OffRAM streams only the pages the next layers actually need in the background — bypassing the OS page cache instead of stalling on OS swap or `mmap`.
-
-> **Just want to run a model in 30 seconds?** See **[QUICKSTART.md](QUICKSTART.md)** ([Русская версия](QUICKSTART.ru.md)).
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/metrics-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/readme/metrics-light.svg">
+    <img alt="OffRAM 32K metrics: -93.3% KV RAM, 11.37x faster vs OS mmap, 0.05% IO stall, 0 runtime dependencies" src="assets/readme/metrics-light.svg" width="960">
+  </picture>
+</p>
 
 ---
 
-## Why OffRAM
+**OffRAM Community** is a standalone C++20 LLM runtime for long contexts (`32K`–`128K+` tokens). When the KV cache outgrows free RAM or VRAM, OffRAM pages it to NVMe in `4 KiB` blocks and prefetches the pages the next layers need with a **2-layer lookahead**, using direct I/O that bypasses the OS page cache. No OS swap, no `mmap` stalls, no Python, no external libraries.
 
-When running local LLMs on long contexts, **KV cache** — not model weights — eats your RAM and forces expensive hardware upgrades or sluggish OS swap stalls.
-
-OffRAM fixes that with a minimal, hardware-native core:
-1. **`4 KiB` cold archive on NVMe SSD (zero read amplification):** older context is quantized to `INT8` and packed into `4096`-byte pages (`2048 B Keys + 2048 B Values`) aligned to physical NVMe blocks (`.offram`, with backward-compatible reads of `.bvkv`).
-2. **Compact index in RAM:** RAM keeps only a flat `Min-Max` page-bounds index plus the hot window (`Hot Sink + Hot LRU`).
-3. **2-layer lookahead prefetch:** while layer `L` computes, OffRAM predicts which pages layer `L + 2` needs and launches asynchronous direct DMA (`Linux io_uring + O_DIRECT`, `Windows IoRing / FILE_FLAG_NO_BUFFERING`, `macOS F_NOCACHE`) so reads finish behind compute.
-4. **Native compute acceleration:** Apple Silicon `Metal` GPU (zero-copy Unified Memory and batched prefill) and CPU SIMD (`AVX2 + F16C`, `ARM NEON`) with zero runtime dependencies.
-
----
-
-## Quick Start
-
-### Install pre-built binary (Linux / macOS)
-
-Pre-built release archives ship for `linux-x86_64` (`AVX2`), `darwin-arm64`, and `windows-x86_64` (`AVX2`):
+## 30-Second Start
 
 ```bash
+# macOS / Linux (pre-built binary)
 curl -fsSL https://raw.githubusercontent.com/offram-org/offram/main/scripts/install.sh | sh
 offram doctor
+
+# Download and run a model
+offram pull qwen3:4b
+offram run qwen3:4b
 ```
 
-### Build from source
+Pre-built release archives ship for `linux-x86_64` (`AVX2`), `darwin-arm64`, and `windows-x86_64` (`AVX2`).
+
+<details>
+<summary><strong>Build from source (Make / CMake)</strong></summary>
 
 ```bash
-make install     # compiles build/bin/offram -> ~/.local/bin/offram (no sudo)
-offram doctor
+make install                     # build/bin/offram -> ~/.local/bin/offram (no sudo)
+make -j8 all check               # offram, offram-probe, offram-predict, offram-bench, offram-test
+OFFRAM_PORTABLE=1 make -j8 all   # no -mcpu/-march=native (redistributable binaries)
+OFFRAM_NO_METAL=1 make -j8 all   # macOS CPU-only build, no Metal frameworks
+make win64                       # MinGW-w64 cross build (x86_64-w64-mingw32-g++-posix)
 ```
-
-CMake is also supported:
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -58,85 +66,141 @@ cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
-### Pull and run a model
-
-```bash
-offram pull qwen2.5:3b
-offram run qwen2.5:3b
-```
-
-Supported aliases include `qwen2.5` (`:0.5b`, `:1.5b`, `:3b`, `:7b`), `qwen2.5-coder` (`:7b`), and `llama3.2` (`:1b`, `:3b`), plus `hf://org/repo/path/file.gguf` and direct `https://...gguf` URLs. Any `.gguf` file in `./models/` or `~/.offram/models/` is detected automatically.
-
-### Start the HTTP server
-
-```bash
-offram serve -m qwen2.5:3b --host 127.0.0.1 --port 11435
-offram ps
-```
-
-Compatible with OpenAI SDKs, Cursor, Continue, Cline, OpenWebUI (`--cors-origin http://localhost:3000`), Claude Code (`POST /v1/messages`), and Ollama clients (`/api/*`).
+</details>
 
 ---
 
-## OffRAM Community vs OffRAM Pro
+## Supported Models
 
-**OffRAM Community** (this open-source repository, `AGPL-3.0-only`) gives individual developers everything needed to run long-context GGUF models locally on laptops and workstations with minimal RAM and direct NVMe KV paging.
+Any GGUF v2/v3 file with one of the architectures below loads directly from `./models/`, `~/.offram/models/`, or a catalog alias. Greedy output is checked token-for-token against `llama.cpp` by [`scripts/verify_oracle_macos.py`](scripts/verify_oracle_macos.py).
 
-**OffRAM Pro** ([`https://offram.org`](https://offram.org)) is built for **teams, production inference servers, multi-agent products, and enterprises** where single-request local execution becomes a bottleneck:
+### Architectures
 
-- **High-throughput concurrent serving:** serve many users and parallel agent workflows simultaneously on the same hardware instead of queuing requests one by one.
-- **Deep multi-step workloads in a fraction of the RAM:** run long reasoning chains and complex agent loops without ballooning memory footprint or degrading accuracy.
-- **Instant warm-start for recurring contexts:** avoid repeating expensive prompt prefill on shared system prompts, large repositories, and recurring sessions across restarts.
-- **Enterprise trust, commercial licensing & support:** stronger integrity guarantees for regulated/production workloads, commercial license options without AGPL copyleft obligations, and direct engineering support.
+| Family | GGUF `general.architecture` | What is implemented | Oracle check |
+| :--- | :--- | :--- | :--- |
+| Llama 2 / 3.x, SmolLM, R1-Distill-Llama | `llama` | `rope_freqs.weight`, linear and YaRN RoPE scaling, GQA | real models |
+| Mistral | `mistral` | sliding-window attention | synthetic |
+| Qwen2 / Qwen2.5 (incl. `1M` context) | `qwen2` | QKV bias, NeoX RoPE, YaRN | real models |
+| Qwen3 | `qwen3` | explicit `key_length` / `value_length`, `q_dim != d_model`, per-head Q/K RMSNorm | real + synthetic |
+| Gemma / Gemma 2 / Gemma 3 | `gemma`, `gemma2`, `gemma3` | `sqrt(d_model)` embedding scale, GEGLU, post-attention and post-FFN norms, attention and final logit soft-capping; SWA on even layers (Gemma 2), `5:1` local:global (Gemma 3) | synthetic |
+| InternLM2 | `internlm2` | standard Llama-style tensors | loads, not oracle-checked |
+| Mixtral | `mixtral` (also `llama` with experts) | sparse MoE, top-K softmax router | synthetic |
+| Qwen2-MoE | `qwen2moe` | MoE + shared expert with sigmoid gate | synthetic |
+| Qwen3-MoE (e.g. 30B-A3B) | `qwen3moe` | MoE, normalized top-K weights | synthetic |
+| OLMoE | `olmoe` | MoE with Q/K norm | real model |
+| PhiMoE | `phimoe` | MoE | loads, not oracle-checked |
+| DeepSeek-V2 / V3 family | `deepseek2` | MLA (low-rank Q and KV, decoupled RoPE, absorbed latent attention, YaRN `mscale²`), sigmoid router with bias, shared experts; compressed latent KV pages | experimental (synthetic only) |
 
-Compare Community vs Pro, explore live capabilities, and request commercial licensing at **[https://offram.org](https://offram.org)**.
+MoE experts load from stacked 3D `ffn_{gate,up,down}_exps` or split per-expert tensors. Router math is NaN-safe on CPU and Metal.
+
+Not supported yet: `gemma3n` (AltUp / LAuReL), `phi3` and other fused-QKV layouts, state-space and hybrid models (Mamba, Jamba, Qwen3-Next), vision/audio towers. Loading them fails with a clear error.
+
+### Weight quantizations (CPU and Metal)
+
+| Group | Types |
+| :--- | :--- |
+| Float | `F32`, `F16`, `BF16` |
+| Legacy blocks | `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0` |
+| K-quants | `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K` |
+| I-quants | `IQ2_XXS`, `IQ2_XS`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, `IQ4_XS` |
+| Microscaling | `MXFP4` |
+
+20 tensor types in total. Codebooks and sign tables are bit-identical to `ggml`. CPU kernels: ARM NEON (+DOTPROD), x86 AVX2 (+FMA/F16C), scalar fallback. Unsupported types (`IQ1_S`, `IQ1_M`, `IQ2_S`, `TQ1_0`, `TQ2_0`) fail with an explicit `Unsupported GGUF tensor quantization` error.
+
+### Chat templates
+
+| Template | Detected by | Typical models |
+| :--- | :--- | :--- |
+| `CHATML` | `<\|im_start\|>` | Qwen2/2.5/3, Qwen-MoE, OLMoE |
+| `LLAMA3` | `<\|start_header_id\|>` / `<\|eot_id\|>` | Llama 3.x |
+| `GEMMA` | `<start_of_turn>` | Gemma 1/2/3 |
+| `MISTRAL` | `[INST]` | Mistral, Mixtral |
+| `GENERIC` | fallback | everything else |
+
+`offram run --raw "<prompt>"` sends the prompt without any template (not combinable with `--system`).
+
+### Catalog aliases
+
+| Alias | Model |
+| :--- | :--- |
+| `qwen3:4b`, `qwen3:8b` | Qwen3 dense |
+| `qwen3:30b-a3b` | Qwen3-MoE 30B (3B active) |
+| `mixtral:8x7b` | Mixtral 8x7B |
+| `gemma3:4b` | Gemma 3 4B |
+| `qwen2.5:0.5b`, `:1.5b`, `:3b`, `:7b`, `qwen2.5-coder:7b` | Qwen2.5 |
+| `llama3.2:1b`, `llama3.2:3b` | Llama 3.2 |
+
+Also accepted: `hf://org/repo/path/file.gguf`, direct `https://...gguf` URLs, and any local `.gguf` path.
 
 ---
 
 ## Benchmarks
 
-Full reproducible benchmarks, hardware configurations, latency/memory charts, and cross-engine comparisons are published on **[https://offram.org](https://offram.org)**.
+### 32K direct NVMe paging
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/benchmarks-32k-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/readme/benchmarks-32k-light.svg">
+    <img alt="32K direct NVMe benchmark charts comparing decode latency and KV RAM footprint" src="assets/readme/benchmarks-32k-light.svg" width="960">
+  </picture>
+</p>
+
+Measured on a `32K` direct NVMe pool (`576 MiB` `INT8` archive, pure resource comparison):
+
+| Metric | Baseline | OffRAM | Delta |
+| :--- | :--- | :--- | :--- |
+| **Decode latency (`p50`)** | `546.7 ms/tok` (cold `OS mmap`) | **`48.1 ms/tok`** | **`11.37x` faster** (`46.3 ms` RAM ceiling) |
+| **Resident KV RAM** | `1,152.0 MiB` (`FP16` full KV) | **`76.9 MiB`** | **`-93.3%` RAM** |
+| **NVMe IO stall** | OS page-fault stall | **`0.05%`** | Async `2-layer lookahead` DMA |
+
+### Short-context speed vs `llama.cpp` (Apple M2 Max)
+
+Measured on Apple M2 Max (`Metal`, `-ngl 99`, zero-copy weights) with [`scripts/verify_oracle_macos.py`](scripts/verify_oracle_macos.py) (`--bench-long`, `22/22 EXACT` greedy token parity against `llama-completion` across 7 synthetic architectures + 4 real models). Single-run timings on a warm laptop have roughly `±10%` thermal variance.
+
+| Model | Prompt | Prefill: OffRAM / `llama.cpp` | Decode: OffRAM / `llama.cpp` | Parity |
+| :--- | :--- | :---: | :---: | :---: |
+| `qwen3-4b-q4_0` | short | `287.9` / `388.4 tok/s` (`74.1%`) | `93.7` / `103.1 tok/s` (`90.9%`) | `EXACT` |
+| `qwen3-4b-q4_0` | `~301` tok | `708.9` / `948.6 tok/s` (`74.7%`) | `88.2` / `92.0 tok/s` (`95.9%`) | `EXACT` |
+| `qwen2.5-3b-instruct-q4_0` | short | `309.7` / `395.6 tok/s` (`78.3%`) | `117.9` / `120.3 tok/s` (`98.0%`) | `EXACT` |
+| `qwen2.5-3b-instruct-q4_0` | `~301` tok | `910.9` / `1217.6 tok/s` (`74.8%`) | `108.5` / `117.8 tok/s` (`92.2%`) | `EXACT` |
+| `qwen2.5-7b-instruct-1m-q4_0` | short | `170.7` / `228.0 tok/s` (`74.9%`) | `62.7` / `71.3 tok/s` (`87.9%`) | `EXACT` |
+| `qwen2.5-7b-instruct-1m-q4_0` | `~301` tok | `419.6` / `555.2 tok/s` (`75.6%`) | `61.1` / `68.3 tok/s` (`89.4%`) | `EXACT` |
+| `olmoe-1b-7b-0924-instruct-q4_k_m` | short | `554.7` / `774.0 tok/s` (`71.7%`) | `197.1` / `205.9 tok/s` (`95.7%`) | `EXACT` |
+| `olmoe-1b-7b-0924-instruct-q4_k_m` | `~301` tok | `1748.3` / `2457.9 tok/s` (`71.1%`) | `185.9` / `201.2 tok/s` (`92.4%`) | `EXACT` |
+
+Full charts, methodology, and long-context comparisons live on **[offram.io](https://offram.io)**.
 
 ---
 
-## Architecture Overview
+## How It Works
 
-```mermaid
-flowchart LR
-    subgraph SSD["NVMe SSD (Cold .offram archive)"]
-        P["4 KiB INT8 KV pages (zero read amplification)"]
-    end
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/architecture-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/readme/architecture-light.svg">
+    <img alt="OffRAM 2-layer lookahead architecture diagram" src="assets/readme/architecture-light.svg" width="960">
+  </picture>
+</p>
 
-    subgraph IO["Direct DMA (bypasses OS page cache)"]
-        R0["Ring 0 (even layers)"]
-        R1["Ring 1 (odd layers)"]
-    end
+1. **`4 KiB` cold NVMe archive (zero read amplification):** older context is quantized to `INT8` and packed into `4096`-byte pages (`2048 B` keys + `2048 B` values) aligned to physical NVMe blocks (`.offram`, legacy `.bvkv` readable). Any `n_kv_heads * head_dim` up to `2048` fits; MLA models store the compressed latent `[c_kv | k_pe]` instead.
+2. **Tiny RAM footprint:** RAM holds a flat `Min-Max` page-bounds index, attention-sink pages, a hot ring of recent tokens, and a 3-slot prefetch buffer.
+3. **2-layer lookahead direct DMA:** while layer `L` computes, OffRAM scores pages for layer `L + 2` and reads the top-K asynchronously (`Linux io_uring + O_DIRECT`, `macOS F_NOCACHE`, `Windows IoRing / FILE_FLAG_NO_BUFFERING`).
+4. **Sliding-window cold spill:** for SWA layers, cold pages outside the window are never read (zero SSD I/O), and the token mask is exact on CPU and Metal.
+5. **Native compute:** Apple Silicon `Metal` (zero-copy weights, tiled GEMM prefill, split-KV decode, grouped MoE GEMM, MLA kernels) and CPU SIMD (`AVX2 + F16C`, `ARM NEON`).
 
-    subgraph RAM["System RAM"]
-        IDX["Flat Min-Max page index"]
-        HOT["Hot Sink + Hot LRU window"]
-        RING["3-slot prefetch ring buffer"]
-    end
+Deep dive: **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** ([Русский](docs/ARCHITECTURE.ru.md)).
 
-    subgraph COMP["Compute (Metal GPU / AVX2 / ARM NEON)"]
-        PRED["2-Layer Lookahead predictor"]
-        ATTN["Layer L attention & FFN"]
-    end
+---
 
-    ATTN -->|"Hidden state h_L"| PRED
-    IDX -->|"Bounds [k_min, k_max]"| PRED
-    PRED -->|"Top-K page IDs for L+2"| IO
-    SSD ==>|"Async direct read"| IO
-    IO ==>|"Slot (L+2) mod 3"| RING
-    HOT --> ATTN
-    RING -->|"Ready slot L mod 3"| ATTN
+## Drop-in Local API Server
+
+```bash
+offram serve -m qwen3:4b --host 127.0.0.1 --port 11435
+offram ps
 ```
 
-See the full internals in **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** ([Русская версия](docs/ARCHITECTURE.ru.md)).
-
----
-
-## HTTP Endpoints & CLI Summary
+Works with OpenAI SDKs, Cursor, Continue, Cline, OpenWebUI (`--cors-origin http://localhost:3000`), Claude Code (`POST /v1/messages`), and Ollama clients (`/api/*`). Community serves one request at a time (`concurrency = 1`); other requests wait in line.
 
 | Endpoint | Format | Purpose |
 | :--- | :--- | :--- |
@@ -145,25 +209,45 @@ See the full internals in **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** ([Р�
 | `POST /v1/completions` | OpenAI / `llama-server` Text | Text completions with sampling + `timings`. |
 | `POST /api/chat` · `/api/generate` | Native Ollama API (NDJSON) | Streaming (default) or sync generation. |
 | `GET /v1/models` · `/api/tags` | Model listing | Local GGUF models. |
-| `GET /health` · `/api/ps` · `/props` · `/slots` | Telemetry | Edition, backend, RAM/NVMe usage, hit rate, `tok/s`, TBW usage. |
+| `GET /health` · `/api/ps` · `/props` · `/slots` | Telemetry | Edition, backend, RAM/NVMe usage, hit rate, `tok/s`, TBW. |
 
-> **Security note:** `offram serve` binds to `127.0.0.1` by default and has no built-in TLS. For network exposure, use `--api-key-file <path>` (or `OFFRAM_API_KEY_FILE` / `OFFRAM_API_KEY`) behind a TLS reverse proxy. See **[SECURITY.md](SECURITY.md)**.
+> **Security:** `offram serve` binds to `127.0.0.1` by default without TLS. For network access, enable `--api-key-file <path>` (or `OFFRAM_API_KEY_FILE` / `OFFRAM_API_KEY`) behind a TLS reverse proxy. See **[SECURITY.md](SECURITY.md)**.
 
 ### Key CLI Commands
 
-- `offram doctor` — inspect OS, SIMD, Metal GPU, I/O backend, storage safety, and local models.
-- `offram pull <alias|hf://|https://>` — download a GGUF model (`--local` saves to `./models/`).
-- `offram list` (`ls`) / `show <model>` / `rm <model...>` — manage local GGUF models.
-- `offram run <model> [prompt]` — one-shot or interactive REPL (`offram -m ... -p ...` also supported).
-- `offram serve -m <model>` / `offram ps` — run and inspect the local HTTP server (`OFFRAM_HOST`).
-- `offram storage [status|setup|set|clean]` — configure SSD/RAM target, quota, and orphan cleanup.
-- `offram config [show|path|get|set|reset]` — inspect or update `~/.offram/config.json`.
+| Command | Action |
+| :--- | :--- |
+| `offram doctor` | Inspect OS, SIMD, Metal GPU, I/O backend, storage safety, and local models. |
+| `offram pull <alias\|hf://\|https://>` | Download a GGUF model (`--local` saves to `./models/`). |
+| `offram list` (`ls`) / `show` / `rm` | Manage local GGUF models. |
+| `offram run <model> [prompt]` | One-shot prompt or interactive REPL (`--raw` skips the chat template). |
+| `offram serve -m <model>` / `offram ps` | Run and inspect the local HTTP server. |
+| `offram storage [status\|setup\|set\|clean]` | Configure SSD/RAM target, quota, and orphan cleanup. |
+| `offram config [show\|path\|get\|set\|reset]` | Inspect or update `~/.offram/config.json`. |
+
+Developer tools: `offram-probe` (hardware and I/O probe), `offram-predict` (page predictor recall and NIAH), `offram-bench` (end-to-end paging pipeline), `offram-test` (unit and parity suite).
 
 ### SSD Wear Safety (`TBW Safety`)
 
-- **Default session cap:** `max_session_tbw_gb = 16` (`16 GiB`, throwing `SessionWriteLimitError` instead of aborting; `0` = explicit unlimited).
-- **Disk quota & reserve:** active `.offram` cache stays bounded by `max_ssd_gb` while preserving `min_free_gb = 5 GiB` via slot reuse.
-- **macOS internal SSD protection:** writes to `/` are blocked by default (`mem://`, `0 B` written) unless you explicitly opt in with `--allow-internal-ssd` or `offram storage setup` / `set`.
+- **Default session cap:** `max_session_tbw_gb = 16` (`16 GiB`, throws `SessionWriteLimitError`; `0` = explicit unlimited).
+- **Quota & free reserve:** `.offram` cache stays bounded by `max_ssd_gb` while preserving `min_free_gb = 5 GiB` via slot reuse.
+- **macOS internal SSD guard:** writes to `/` are blocked by default (`mem://`, `0 B` written) unless you opt in with `--allow-internal-ssd` or `offram storage setup` / `set`.
+
+---
+
+## Community vs Pro
+
+| | OffRAM Community (`AGPL-3.0`) | OffRAM Pro (Commercial, [offram.io](https://offram.io)) |
+| :--- | :--- | :--- |
+| Direct `4 KiB` NVMe KV paging, 2-layer lookahead, SWA cold spill | Included | Included |
+| All architectures, MoE, DeepSeek MLA, 20 quantizations, Metal + CPU SIMD | Included | Included |
+| OpenAI / Anthropic / Ollama API server | Included (`concurrency = 1`) | Included |
+| Continuous batching & multi-agent CoW prefix sharing | — | Included (`concurrency = 8+`) |
+| Reasoning KV compression (`--reasoning`) | — | Included |
+| Verifiable proof-of-inference (`"verifiable": true`) | — | Included |
+| Enterprise licensing & support | `AGPL-3.0-only` | Commercial license (no copyleft) + direct support |
+
+Pro-only flags in Community return a clear error that points to [offram.io](https://offram.io): `--reasoning` and `-np N > 1` on the CLI, `"verifiable": true` as HTTP `400`.
 
 ---
 
@@ -172,13 +256,13 @@ See the full internals in **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** ([Р�
 - Quick Start: [QUICKSTART.md](QUICKSTART.md) · [QUICKSTART.ru.md](QUICKSTART.ru.md)
 - Architecture: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · [docs/ARCHITECTURE.ru.md](docs/ARCHITECTURE.ru.md)
 - Security: [SECURITY.md](SECURITY.md) · [SECURITY.ru.md](SECURITY.ru.md)
-- Contributing: [CONTRIBUTING.md](CONTRIBUTING.md) · [CONTRIBUTING.ru.md](CONTRIBUTING.ru.md)
+- Contributing: [CONTRIBUTING.md](CONTRIBUTING.md) · [CONTRIBUTING.ru.md](CONTRIBUTING.ru.md) · [CLA.md](CLA.md)
 - Changelog: [CHANGELOG.md](CHANGELOG.md) · [CHANGELOG.ru.md](CHANGELOG.ru.md)
 
----
+## License (dual licensing)
 
-## License
+Copyright (C) 2026 OffRAM Contributors.
 
-Copyright (C) 2026 OffRAM Contributors. OffRAM Community is licensed under **AGPL-3.0-only**. See [LICENSE](LICENSE).
-
-Commercial licensing and **OffRAM Pro** are available at **[https://offram.org](https://offram.org)**.
+- **OffRAM Community** (this repository) is licensed under **AGPL-3.0-only**. See [LICENSE](LICENSE).
+- A **commercial license** without AGPL obligations (**OffRAM Pro**) is available at **[offram.io](https://offram.io)**.
+- Contributions are accepted under the [Contributor License Agreement](CLA.md), which keeps dual licensing possible.

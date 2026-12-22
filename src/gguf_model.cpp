@@ -36,6 +36,9 @@
 #if defined(__AVX2__) || defined(__F16C__)
 #include <immintrin.h>
 #endif
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#include <emmintrin.h>
+#endif
 #if defined(__ARM_NEON)
 #include <arm_neon.h>
 #endif
@@ -175,6 +178,7 @@ inline std::string ggml_type_label(GgmlType t) {
         case 23: return "IQ4_XS";
         case 29: return "IQ1_M";
         case 30: return "BF16";
+        case 39: return "MXFP4";
         default: return "type=" + std::to_string(static_cast<uint32_t>(t));
     }
 }
@@ -207,13 +211,20 @@ size_t ggml_row_bytes(GgmlType t, uint64_t ne0) {
         case GgmlType::Q6_K:
             if (ne0 % 256 != 0) throw std::runtime_error("GGML Q6_K ne0 must be multiple of 256");
             return checked_mul_size(ne0 / 256, sizeof(RawBlockQ6_K), "row_bytes(Q6_K)");
+        case GgmlType::Q2_K:
         case GgmlType::Q3_K:
         case GgmlType::Q5_K:
+        case GgmlType::IQ2_XXS:
+        case GgmlType::IQ2_XS:
+        case GgmlType::IQ3_XXS:
+        case GgmlType::IQ3_S:
         case GgmlType::IQ4_NL:
         case GgmlType::IQ4_XS:
+        case GgmlType::BF16:
+        case GgmlType::MXFP4:
             return quants_extra::extra_row_bytes(static_cast<uint32_t>(t), ne0);
         default:
-            throw std::runtime_error("Unsupported GGUF tensor quantization '" + ggml_type_label(t) + "' (ID " + std::to_string(static_cast<uint32_t>(t)) + "; supported: F32, F16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS)");
+            throw std::runtime_error("Unsupported GGUF tensor quantization '" + ggml_type_label(t) + "' (ID " + std::to_string(static_cast<uint32_t>(t)) + "; supported: F32, F16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ2_XXS, IQ2_XS, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, BF16, MXFP4)");
     }
 }
 
@@ -400,6 +411,7 @@ std::string file_type_to_quant_name(uint32_t ft) {
         case 30: return "IQ4_XS";
         case 31: return "IQ1_M";
         case 32: return "BF16";
+        case 38: return "MXFP4_MOE";
         default: return "";
     }
 }
@@ -418,9 +430,14 @@ std::string ggml_type_to_quant_name(uint32_t t) {
         case 12: return "Q4_K";
         case 13: return "Q5_K";
         case 14: return "Q6_K";
+        case 16: return "IQ2_XXS";
+        case 17: return "IQ2_XS";
+        case 18: return "IQ3_XXS";
         case 20: return "IQ4_NL";
+        case 21: return "IQ3_S";
         case 23: return "IQ4_XS";
         case 30: return "BF16";
+        case 39: return "MXFP4";
         default: return "TYPE_" + std::to_string(t);
     }
 }
@@ -497,7 +514,7 @@ inline float dot_row_q4_0_q8_0(const RawBlockQ4_0* w_row, const BlockQ8_0* x_row
         __m256i prod32 = _mm256_madd_epi16(
             _mm256_maddubs_epi16(nibbles, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_row[b].qs))),
             ones16);
-        acc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(prod32), _mm256_set1_ps(d), acc0);
+        acc0 = quants_extra::detail::avx2_fmadd_ps(_mm256_cvtepi32_ps(prod32), _mm256_set1_ps(d), acc0);
     }
     return hsum256_ps(acc0) - bias0;
 #elif defined(__ARM_FEATURE_DOTPROD)
@@ -595,7 +612,7 @@ inline void dot_row_q4_0_q8_0_batch8(const RawBlockQ4_0* w_row, const BlockQ8_0*
                 (CORR) += d * static_cast<float>(8 * xb.isum());                                                \
                 __m256i q8 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb.qs));                       \
                 __m256i p32 = _mm256_madd_epi16(_mm256_maddubs_epi16(nib, q8), ones16);                         \
-                (ACC) = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p32), _mm256_set1_ps(d), (ACC));                     \
+                (ACC) = quants_extra::detail::avx2_fmadd_ps(_mm256_cvtepi32_ps(p32), _mm256_set1_ps(d), (ACC));              \
             } while (0)
 
         STEP_B8(0, a0, c0); STEP_B8(1, a1, c1); STEP_B8(2, a2, c2); STEP_B8(3, a3, c3);
@@ -627,7 +644,7 @@ inline float dot_row_q8_0_q8_0(const RawBlockQ8_0* w_row, const BlockQ8_0* x_row
         const __m256i p32_lo = _mm256_madd_epi16(_mm256_cvtepi8_epi16(w_lo), _mm256_cvtepi8_epi16(x_lo));
         const __m256i p32_hi = _mm256_madd_epi16(_mm256_cvtepi8_epi16(w_hi), _mm256_cvtepi8_epi16(x_hi));
         const __m256i p32 = _mm256_add_epi32(p32_lo, p32_hi);
-        acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p32), _mm256_set1_ps(d), acc);
+        acc = quants_extra::detail::avx2_fmadd_ps(_mm256_cvtepi32_ps(p32), _mm256_set1_ps(d), acc);
     }
     return hsum256_ps(acc);
 #elif defined(__ARM_FEATURE_DOTPROD)
@@ -715,8 +732,8 @@ inline float dot_row_q4_K_q8_0(const RawBlockQ4_K* w_row, const BlockQ8_0* x_row
 
             const float s0 = d * xb0.d * static_cast<float>(sc1);
             const float s1 = d * xb1.d * static_cast<float>(sc2);
-            acc_f = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p32_0), _mm256_set1_ps(s0), acc_f);
-            acc_f = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p32_1), _mm256_set1_ps(s1), acc_f);
+            acc_f = quants_extra::detail::avx2_fmadd_ps(_mm256_cvtepi32_ps(p32_0), _mm256_set1_ps(s0), acc_f);
+            acc_f = quants_extra::detail::avx2_fmadd_ps(_mm256_cvtepi32_ps(p32_1), _mm256_set1_ps(s1), acc_f);
 
             min_total += dmin * (xb0.d * static_cast<float>(static_cast<int32_t>(m1) * xb0.isum()) +
                                  xb1.d * static_cast<float>(static_cast<int32_t>(m2) * xb1.isum()));
@@ -859,7 +876,7 @@ inline float dot_row_q6_K_q8_0(const RawBlockQ6_K* w_row, const BlockQ8_0* x_row
         __m256i vsc = _mm256_set_m128i(_mm_set1_epi16(sc1), _mm_set1_epi16(sc0));
         __m256i p32 = _mm256_madd_epi16(p16, vsc);
         const float scale = d_all * xb.d;
-        acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p32), _mm256_set1_ps(scale), acc);
+        acc = quants_extra::detail::avx2_fmadd_ps(_mm256_cvtepi32_ps(p32), _mm256_set1_ps(scale), acc);
         bsum += scale * static_cast<float>(32 * (static_cast<int32_t>(sc0) * xb.isum_lo +
                                                  static_cast<int32_t>(sc1) * xb.isum_hi));
     };
@@ -1979,6 +1996,9 @@ GgufSummary GgufModel::inspect_gguf_file(const std::string& path) {
         for (uint64_t i = 0; i < n_tensors; ++i) {
             (void)cur.read_str();
             const uint32_t n_dims = cur.read<uint32_t>();
+            if (n_dims == 0 || n_dims > 4) {
+                throw std::runtime_error("Invalid tensor rank in GGUF summary: " + std::to_string(n_dims));
+            }
             cur.skip_bytes(static_cast<uint64_t>(n_dims) * sizeof(uint64_t));
             const uint32_t ttype = cur.read<uint32_t>();
             cur.skip_bytes(sizeof(uint64_t));
@@ -2007,6 +2027,7 @@ void GgufModel::load(const std::string& gguf_path) {
     token_embd_ = nullptr;
     output_norm_ = nullptr;
     output_head_ = nullptr;
+    rope_freqs_ = nullptr;
     vocab_.clear();
     special_tokens_.clear();
     token_to_id_.clear();
@@ -2098,6 +2119,8 @@ void GgufModel::load(const std::string& gguf_path) {
     std::vector<int32_t> token_types;
     std::vector<std::pair<std::string, uint32_t>> arch_u32_kvs;
     std::vector<std::pair<std::string, float>> arch_f32_kvs;
+    std::vector<std::pair<std::string, bool>> arch_bool_kvs;
+    std::vector<std::pair<std::string, std::string>> arch_str_kvs;
 
     for (uint64_t i = 0; i < n_kv; ++i) {
         std::string key = cur.read_str();
@@ -2175,71 +2198,245 @@ void GgufModel::load(const std::string& gguf_path) {
                     key.ends_with(".embedding_length") ||
                     key.ends_with(".feed_forward_length") ||
                     key.ends_with(".attention.head_count") ||
-                    key.ends_with(".attention.head_count_kv"))) {
+                    key.ends_with(".attention.head_count_kv") ||
+                    key.ends_with(".attention.key_length") ||
+                    key.ends_with(".attention.value_length") ||
+                    key.ends_with(".attention.key_length_mla") ||
+                    key.ends_with(".attention.value_length_mla") ||
+                    key.ends_with(".attention.kv_lora_rank") ||
+                    key.ends_with(".attention.q_lora_rank") ||
+                    key.ends_with(".leading_dense_block_count") ||
+                    key.ends_with(".attention.sliding_window") ||
+                    key.ends_with(".rope.dimension_count") ||
+                    key.ends_with(".rope.scaling.original_context_length") ||
+                    key.ends_with(".expert_count") ||
+                    key.ends_with(".expert_used_count") ||
+                    key.ends_with(".expert_feed_forward_length") ||
+                    key.ends_with(".expert_shared_count") ||
+                    key.ends_with(".expert_shared_feed_forward_length") ||
+                    key.ends_with(".expert_gating_func") ||
+                    key.ends_with(".expert_weights_norm"))) {
             const uint32_t val = read_u32_meta(cur, vtype, key);
             arch_u32_kvs.emplace_back(std::move(key), val);
         } else if ((vtype == 6 || vtype == 12) &&
                    (key.ends_with(".attention.layer_norm_rms_epsilon") ||
-                    key.ends_with(".rope.freq_base"))) {
+                    key.ends_with(".rope.freq_base") ||
+                    key.ends_with(".rope.scaling.factor") ||
+                    key.ends_with(".rope.scaling.attn_factor") ||
+                    key.ends_with(".rope.scaling.yarn_beta_fast") ||
+                    key.ends_with(".rope.scaling.yarn_beta_slow") ||
+                    key.ends_with(".rope.scaling.yarn_ext_factor") ||
+                    key.ends_with(".rope.scaling.yarn_log_multiplier") ||
+                    key.ends_with(".attn_logit_softcapping") ||
+                    key.ends_with(".final_logit_softcapping") ||
+                    key.ends_with(".expert_weights_scale"))) {
             const float val = read_f32_meta(cur, vtype, key);
             arch_f32_kvs.emplace_back(std::move(key), val);
+        } else if (vtype == 7 && key.ends_with(".expert_weights_norm")) {
+            const bool val = (cur.read<uint8_t>() != 0);
+            arch_bool_kvs.emplace_back(std::move(key), val);
+        } else if (vtype == 8 &&
+                   (key.ends_with(".rope.scaling.type") ||
+                    key.ends_with(".expert_gating_func"))) {
+            std::string val = cur.read_str();
+            arch_str_kvs.emplace_back(std::move(key), std::move(val));
         } else {
             skip_gguf_value(cur, vtype);
         }
     }
 
-    if (!cfg_.arch.empty()) {
-        auto resolve_u32 = [&](const char* suffix, uint32_t& dst) {
+    uint32_t key_length = 0;
+    uint32_t value_length = 0;
+    uint32_t key_length_mla = 0;
+    uint32_t value_length_mla = 0;
+    float rope_scaling_factor = 0.0f;
+    bool has_explicit_exp_norm = false;
+    auto resolve_u32 = [&](const char* suffix, uint32_t& dst) {
+        if (!cfg_.arch.empty()) {
             const std::string full = cfg_.arch + suffix;
             for (const auto& [k, v] : arch_u32_kvs) {
                 if (k == full) dst = v;
             }
-        };
-        auto resolve_f32 = [&](const char* suffix, float& dst) {
+        } else {
+            for (const auto& [k, v] : arch_u32_kvs) {
+                if (k.ends_with(suffix)) dst = v;
+            }
+        }
+    };
+    auto resolve_f32 = [&](const char* suffix, float& dst) {
+        if (!cfg_.arch.empty()) {
             const std::string full = cfg_.arch + suffix;
             for (const auto& [k, v] : arch_f32_kvs) {
                 if (k == full) dst = v;
             }
-        };
-        resolve_u32(".block_count", cfg_.n_layers);
-        resolve_u32(".embedding_length", cfg_.d_model);
-        resolve_u32(".feed_forward_length", cfg_.ffn_dim);
-        resolve_u32(".attention.head_count", cfg_.n_heads);
-        resolve_u32(".attention.head_count_kv", cfg_.n_kv_heads);
-        resolve_f32(".attention.layer_norm_rms_epsilon", cfg_.rms_eps);
-        resolve_f32(".rope.freq_base", cfg_.rope_theta);
-    } else {
-        for (const auto& [k, v] : arch_u32_kvs) {
-            if (k.ends_with(".block_count")) cfg_.n_layers = v;
-            else if (k.ends_with(".embedding_length")) cfg_.d_model = v;
-            else if (k.ends_with(".feed_forward_length")) cfg_.ffn_dim = v;
-            else if (k.ends_with(".attention.head_count_kv")) cfg_.n_kv_heads = v;
-            else if (k.ends_with(".attention.head_count")) cfg_.n_heads = v;
+        } else {
+            for (const auto& [k, v] : arch_f32_kvs) {
+                if (k.ends_with(suffix)) dst = v;
+            }
         }
-        for (const auto& [k, v] : arch_f32_kvs) {
-            if (k.ends_with(".attention.layer_norm_rms_epsilon")) cfg_.rms_eps = v;
-            else if (k.ends_with(".rope.freq_base")) cfg_.rope_theta = v;
+    };
+    auto resolve_str = [&](const char* suffix, std::string& dst) {
+        if (!cfg_.arch.empty()) {
+            const std::string full = cfg_.arch + suffix;
+            for (const auto& [k, v] : arch_str_kvs) {
+                if (k == full) dst = v;
+            }
+        } else {
+            for (const auto& [k, v] : arch_str_kvs) {
+                if (k.ends_with(suffix)) dst = v;
+            }
+        }
+    };
+
+    resolve_u32(".block_count", cfg_.n_layers);
+    resolve_u32(".embedding_length", cfg_.d_model);
+    resolve_u32(".feed_forward_length", cfg_.ffn_dim);
+    resolve_u32(".attention.head_count", cfg_.n_heads);
+    resolve_u32(".attention.head_count_kv", cfg_.n_kv_heads);
+    resolve_u32(".attention.key_length", key_length);
+    resolve_u32(".attention.value_length", value_length);
+    resolve_u32(".attention.key_length_mla", key_length_mla);
+    resolve_u32(".attention.value_length_mla", value_length_mla);
+    resolve_u32(".attention.kv_lora_rank", cfg_.kv_lora_rank);
+    resolve_u32(".attention.q_lora_rank", cfg_.q_lora_rank);
+    resolve_u32(".leading_dense_block_count", cfg_.leading_dense_block_count);
+    resolve_u32(".attention.sliding_window", cfg_.sliding_window);
+    resolve_u32(".rope.dimension_count", cfg_.rope_dim);
+    resolve_u32(".rope.scaling.original_context_length", cfg_.rope_orig_ctx);
+    resolve_u32(".expert_count", cfg_.n_experts);
+    resolve_u32(".expert_used_count", cfg_.n_experts_used);
+    resolve_u32(".expert_feed_forward_length", cfg_.expert_ffn_dim);
+    resolve_u32(".expert_shared_count", cfg_.n_shared_experts);
+    resolve_u32(".expert_shared_feed_forward_length", cfg_.shared_ffn_dim);
+    resolve_u32(".expert_gating_func", cfg_.expert_gating_func);
+    {
+        uint32_t exp_norm_u32 = 0;
+        const std::string norm_key = cfg_.arch + ".expert_weights_norm";
+        for (const auto& [k, v] : arch_bool_kvs) {
+            if (cfg_.arch.empty() ? k.ends_with(".expert_weights_norm") : (k == norm_key)) {
+                cfg_.expert_weights_norm = v;
+                has_explicit_exp_norm = true;
+            }
+        }
+        for (const auto& [k, v] : arch_u32_kvs) {
+            if (cfg_.arch.empty() ? k.ends_with(".expert_weights_norm") : (k == norm_key)) {
+                exp_norm_u32 = v;
+                cfg_.expert_weights_norm = (exp_norm_u32 != 0);
+                has_explicit_exp_norm = true;
+            }
         }
     }
+    resolve_f32(".attention.layer_norm_rms_epsilon", cfg_.rms_eps);
+    resolve_f32(".rope.freq_base", cfg_.rope_theta);
+    resolve_f32(".rope.scaling.factor", rope_scaling_factor);
+    resolve_f32(".rope.scaling.attn_factor", cfg_.rope_attn_factor);
+    resolve_f32(".rope.scaling.yarn_beta_fast", cfg_.yarn_beta_fast);
+    resolve_f32(".rope.scaling.yarn_beta_slow", cfg_.yarn_beta_slow);
+    resolve_f32(".rope.scaling.yarn_ext_factor", cfg_.yarn_ext_factor);
+    resolve_f32(".rope.scaling.yarn_log_multiplier", cfg_.yarn_log_mul);
+    resolve_f32(".attn_logit_softcapping", cfg_.attn_logit_softcap);
+    resolve_f32(".final_logit_softcapping", cfg_.final_logit_softcap);
+    resolve_f32(".expert_weights_scale", cfg_.expert_weights_scale);
+    resolve_str(".rope.scaling.type", cfg_.rope_scaling_type);
+    {
+        std::string gating_str;
+        resolve_str(".expert_gating_func", gating_str);
+        if (gating_str == "softmax") cfg_.expert_gating_func = 1;
+        else if (gating_str == "sigmoid") cfg_.expert_gating_func = 2;
+    }
+    if (rope_scaling_factor > 0.0f && cfg_.rope_scaling_type == "linear") {
+        cfg_.rope_freq_scale = 1.0f / rope_scaling_factor;
+    } else if (rope_scaling_factor > 0.0f && cfg_.rope_scaling_type == "yarn") {
+        cfg_.rope_freq_scale = 1.0f / rope_scaling_factor;
+        if (cfg_.yarn_ext_factor < 0.0f) cfg_.yarn_ext_factor = 1.0f;
+    }
+    if (!has_explicit_exp_norm && cfg_.n_experts > 0) {
+        cfg_.expert_weights_norm = (cfg_.arch == "mixtral" || cfg_.arch == "qwen3moe" ||
+                                    cfg_.arch == "deepseek2" || cfg_.arch == "llama");
+    }
+    if (cfg_.expert_gating_func == 0) cfg_.expert_gating_func = 1;
+    if (cfg_.expert_weights_scale == 0.0f) cfg_.expert_weights_scale = 1.0f;
+    if (cfg_.ffn_dim == 0 && cfg_.expert_ffn_dim > 0) {
+        cfg_.ffn_dim = cfg_.expert_ffn_dim;
+    }
 
-    if (cfg_.n_layers == 0 || cfg_.d_model == 0 || cfg_.n_heads == 0 || cfg_.ffn_dim == 0) {
+    if (cfg_.n_layers == 0 || cfg_.d_model == 0 || cfg_.n_heads == 0 ||
+        (cfg_.ffn_dim == 0 && cfg_.expert_ffn_dim == 0)) {
         if (!cfg_.arch.empty()) {
             throw std::runtime_error(
                 "Unsupported GGUF architecture '" + cfg_.arch +
-                "' (GGUF missing core transformer dimensions for uniform dense GQA; supported: qwen2, llama, mistral, gemma & compatible dense GGUFs)");
+                "' (GGUF missing core transformer dimensions; supported: llama, mistral, internlm2, qwen2, qwen3, gemma/gemma2/gemma3, mixtral, qwen2moe, qwen3moe, olmoe, phimoe, deepseek2)");
         }
         throw std::runtime_error("GGUF missing core transformer dimensions");
     }
-    if (cfg_.d_model % cfg_.n_heads != 0) {
-        throw std::runtime_error("GGUF d_model must be divisible by n_heads");
+    if (cfg_.arch == "gemma3n") {
+        // shortcut: AltUp, LAuReL and per-layer embeddings are not implemented; fail loudly instead of wrong tokens.
+        throw std::runtime_error("Unsupported GGUF architecture 'gemma3n' (AltUp/LAuReL/per-layer embeddings not implemented yet); use gemma3");
     }
     if (cfg_.n_kv_heads == 0) cfg_.n_kv_heads = cfg_.n_heads;
-    cfg_.head_dim = cfg_.d_model / cfg_.n_heads;
-    if (cfg_.d_model % 32 != 0 || cfg_.ffn_dim % 32 != 0 || cfg_.head_dim % 32 != 0) {
-        throw std::runtime_error("GGUF transformer dimensions must be multiples of 32");
+    if (cfg_.is_mla()) {
+        // Verified against llama.cpp build 12977:
+        // key_length = kv_lora_rank + qk_rope_head_dim (cache row width)
+        // key_length_mla = qk_nope_head_dim + qk_rope_head_dim (q_b output per head)
+        // value_length_mla = v_head_dim
+        cfg_.qk_rope_head_dim = (cfg_.rope_dim > 0) ? cfg_.rope_dim : 64u;
+        if (key_length_mla == 0 && key_length > 0 &&
+            key_length != cfg_.kv_lora_rank + cfg_.qk_rope_head_dim) {
+            key_length_mla = key_length;
+        }
+        if (value_length_mla == 0 && value_length > 0 &&
+            value_length != cfg_.kv_lora_rank) {
+            value_length_mla = value_length;
+        }
+        if (key_length_mla > cfg_.qk_rope_head_dim) {
+            cfg_.qk_nope_head_dim = key_length_mla - cfg_.qk_rope_head_dim;
+        } else if (key_length_mla > 0) {
+            cfg_.qk_nope_head_dim = key_length_mla;
+            key_length_mla = cfg_.qk_nope_head_dim + cfg_.qk_rope_head_dim;
+        } else {
+            throw std::runtime_error("deepseek2 MLA requires attention.key_length_mla");
+        }
+        cfg_.v_head_dim = (value_length_mla > 0) ? value_length_mla : cfg_.qk_nope_head_dim;
+        cfg_.head_dim = key_length_mla; // qk_nope + qk_rope (also drives softmax scale 1/sqrt(head_dim))
+        cfg_.rope_dim = cfg_.qk_rope_head_dim;
+        cfg_.q_dim = cfg_.n_heads * cfg_.head_dim;
+        cfg_.kv_dim = cfg_.kv_lora_rank; // compressed latent dim stored per token
+        cfg_.n_kv_heads = 1;
+        if (cfg_.d_model % 32 != 0 || cfg_.kv_lora_rank % 32 != 0 || cfg_.qk_rope_head_dim % 32 != 0 ||
+            (cfg_.ffn_dim > 0 && cfg_.ffn_dim % 32 != 0) ||
+            (cfg_.expert_ffn_dim > 0 && cfg_.expert_ffn_dim % 32 != 0)) {
+            throw std::runtime_error("MLA GGUF dimensions must be multiples of 32");
+        }
+    } else {
+        if (key_length > 0) {
+            if (value_length > 0 && value_length != key_length) {
+                throw std::runtime_error("Unsupported asymmetric attention key_length != value_length");
+            }
+            cfg_.head_dim = key_length;
+        } else {
+            if (cfg_.d_model % cfg_.n_heads != 0) {
+                throw std::runtime_error("GGUF d_model must be divisible by n_heads when attention.key_length is absent");
+            }
+            cfg_.head_dim = cfg_.d_model / cfg_.n_heads;
+        }
+        cfg_.q_dim = cfg_.n_heads * cfg_.head_dim;
+        cfg_.kv_dim = cfg_.n_kv_heads * cfg_.head_dim;
+        if (cfg_.rope_dim == 0) cfg_.rope_dim = cfg_.head_dim;
+        if (cfg_.d_model % 32 != 0 || cfg_.head_dim % 32 != 0 ||
+            (cfg_.ffn_dim > 0 && cfg_.ffn_dim % 32 != 0) ||
+            (cfg_.expert_ffn_dim > 0 && cfg_.expert_ffn_dim % 32 != 0)) {
+            throw std::runtime_error("GGUF transformer dimensions must be multiples of 32");
+        }
     }
-    // Standard adjacent-pair RoPE on llama/mistral; NeoX half-split RoPE on modern GQA families
-    cfg_.rope_neox = (cfg_.arch != "llama" && cfg_.arch != "mistral");
+    const bool is_gemma = (cfg_.arch == "gemma" || cfg_.arch == "gemma2" ||
+                           cfg_.arch == "gemma3" || cfg_.arch == "gemma3n");
+    if (is_gemma) {
+        cfg_.embd_scale = std::sqrt(static_cast<float>(cfg_.d_model));
+        cfg_.ffn_geglu = true;
+    }
+    // Standard adjacent-pair RoPE on llama/mistral/mixtral/deepseek; NeoX half-split RoPE on qwen2/qwen3/gemma/olmoe/phimoe
+    cfg_.rope_neox = !(cfg_.arch == "llama" || cfg_.arch == "mistral" || cfg_.arch == "mixtral" ||
+                       cfg_.arch == "deepseek" || cfg_.arch == "deepseek2" || cfg_.arch == "internlm2");
 
     finalize_vocab_metadata(token_types, /*preserve_explicit_eot=*/false);
 
@@ -2267,13 +2464,15 @@ void GgufModel::load(const std::string& gguf_path) {
             ne[d] = dim;
         }
         tv.ne0 = ne[0];
-        uint64_t ne1 = checked_mul_u64(ne[1], ne[2], "tensor ne1");
-        ne1 = checked_mul_u64(ne1, ne[3], "tensor ne1");
-        tv.ne1 = ne1;
+        tv.ne1 = ne[1];
+        tv.ne2 = ne[2];
+        tv.ne3 = ne[3];
+        uint64_t total_rows = checked_mul_u64(ne[1], ne[2], "tensor total_rows");
+        total_rows = checked_mul_u64(total_rows, ne[3], "tensor total_rows");
         tv.type = static_cast<GgmlType>(cur.read<uint32_t>());
         uint64_t rel_off = cur.read<uint64_t>();
         const size_t row_bytes = ggml_row_bytes(tv.type, tv.ne0);
-        tv.byte_size = checked_mul_size(static_cast<uint64_t>(row_bytes), tv.ne1, "tensor byte_size");
+        tv.byte_size = checked_mul_size(static_cast<uint64_t>(row_bytes), total_rows, "tensor byte_size");
         infos[i] = RawInfo{tv, rel_off};
     }
 
@@ -2306,6 +2505,7 @@ void GgufModel::load(const std::string& gguf_path) {
     output_norm_ = req("output_norm.weight");
     output_head_ = opt("output.weight");
     if (!output_head_) output_head_ = token_embd_;
+    rope_freqs_ = opt("rope_freqs.weight");
 
     if (token_embd_->ne0 != cfg_.d_model) {
         throw std::runtime_error("Invalid token_embd.weight ne0");
@@ -2325,51 +2525,213 @@ void GgufModel::load(const std::string& gguf_path) {
     cfg_.vocab_size = static_cast<uint32_t>(output_head_->ne1);
     real_vocab_size_ = vocab_.empty() ? static_cast<size_t>(cfg_.vocab_size) : vocab_.size();
 
-    const uint64_t q_dim = static_cast<uint64_t>(cfg_.n_heads) * cfg_.head_dim;
-    const uint64_t kv_dim = static_cast<uint64_t>(cfg_.n_kv_heads) * cfg_.head_dim;
+    const uint64_t q_dim = static_cast<uint64_t>(cfg_.q_dim);
+    const uint64_t kv_dim = static_cast<uint64_t>(cfg_.kv_dim);
     auto check_shape = [](const TensorView* tv, uint64_t exp_ne0, uint64_t exp_ne1, const std::string& name) {
         if (tv->ne0 != exp_ne0 || tv->ne1 != exp_ne1) {
             throw std::runtime_error("Invalid GGUF tensor shape for " + name);
         }
     };
 
-    layers_.resize(cfg_.n_layers);
+    layers_.assign(cfg_.n_layers, LayerWeights{});
     for (uint32_t l = 0; l < cfg_.n_layers; ++l) {
         std::string p = "blk." + std::to_string(l) + ".";
-        layers_[l].attn_norm = req(p + "attn_norm.weight");
-        if (layers_[l].attn_norm->ne0 != cfg_.d_model) {
+        LayerWeights& lw = layers_[l];
+        lw.attn_norm = req(p + "attn_norm.weight");
+        if (lw.attn_norm->ne0 != cfg_.d_model) {
             throw std::runtime_error("Invalid GGUF tensor shape for " + p + "attn_norm.weight");
         }
-        layers_[l].wq = req(p + "attn_q.weight");
-        check_shape(layers_[l].wq, cfg_.d_model, q_dim, p + "attn_q.weight");
-        layers_[l].bq = opt(p + "attn_q.bias");
-        if (layers_[l].bq && layers_[l].bq->ne0 != q_dim) {
-            throw std::runtime_error("Invalid GGUF tensor shape for " + p + "attn_q.bias");
+        lw.attn_q_norm = opt(p + "attn_q_norm.weight");
+        if (lw.attn_q_norm && lw.attn_q_norm->ne0 != cfg_.head_dim && lw.attn_q_norm->ne0 != q_dim) {
+            throw std::runtime_error("Invalid GGUF tensor shape for " + p + "attn_q_norm.weight");
         }
-        layers_[l].wk = req(p + "attn_k.weight");
-        check_shape(layers_[l].wk, cfg_.d_model, kv_dim, p + "attn_k.weight");
-        layers_[l].bk = opt(p + "attn_k.bias");
-        if (layers_[l].bk && layers_[l].bk->ne0 != kv_dim) {
-            throw std::runtime_error("Invalid GGUF tensor shape for " + p + "attn_k.bias");
+        lw.attn_k_norm = opt(p + "attn_k_norm.weight");
+        if (lw.attn_k_norm && lw.attn_k_norm->ne0 != cfg_.head_dim && lw.attn_k_norm->ne0 != kv_dim) {
+            throw std::runtime_error("Invalid GGUF tensor shape for " + p + "attn_k_norm.weight");
         }
-        layers_[l].wv = req(p + "attn_v.weight");
-        check_shape(layers_[l].wv, cfg_.d_model, kv_dim, p + "attn_v.weight");
-        layers_[l].bv = opt(p + "attn_v.bias");
-        if (layers_[l].bv && layers_[l].bv->ne0 != kv_dim) {
-            throw std::runtime_error("Invalid GGUF tensor shape for " + p + "attn_v.bias");
+        lw.attn_post_norm = opt(p + "post_attention_norm.weight");
+        if (!lw.attn_post_norm) lw.attn_post_norm = opt(p + "attn_post_norm.weight");
+        if (lw.attn_post_norm && lw.attn_post_norm->ne0 != cfg_.d_model) {
+            throw std::runtime_error("Invalid GGUF tensor shape for " + p + "post_attention_norm.weight");
         }
-        layers_[l].wo = req(p + "attn_output.weight");
-        check_shape(layers_[l].wo, q_dim, cfg_.d_model, p + "attn_output.weight");
-        layers_[l].ffn_norm = req(p + "ffn_norm.weight");
-        if (layers_[l].ffn_norm->ne0 != cfg_.d_model) {
+        if (cfg_.is_mla()) {
+            if (cfg_.q_lora_rank > 0) {
+                lw.attn_q_a = req(p + "attn_q_a.weight");
+                check_shape(lw.attn_q_a, cfg_.d_model, cfg_.q_lora_rank, p + "attn_q_a.weight");
+                lw.attn_q_a_norm = req(p + "attn_q_a_norm.weight");
+                if (lw.attn_q_a_norm->ne0 != cfg_.q_lora_rank) {
+                    throw std::runtime_error("Invalid GGUF tensor shape for " + p + "attn_q_a_norm.weight");
+                }
+                lw.attn_q_b = req(p + "attn_q_b.weight");
+                check_shape(lw.attn_q_b, cfg_.q_lora_rank, q_dim, p + "attn_q_b.weight");
+            } else {
+                lw.wq = req(p + "attn_q.weight");
+                check_shape(lw.wq, cfg_.d_model, q_dim, p + "attn_q.weight");
+            }
+            lw.attn_kv_a_mqa = req(p + "attn_kv_a_mqa.weight");
+            check_shape(lw.attn_kv_a_mqa, cfg_.d_model,
+                        static_cast<uint64_t>(cfg_.kv_lora_rank) + cfg_.qk_rope_head_dim,
+                        p + "attn_kv_a_mqa.weight");
+            lw.attn_kv_a_norm = req(p + "attn_kv_a_norm.weight");
+            if (lw.attn_kv_a_norm->ne0 != cfg_.kv_lora_rank) {
+                throw std::runtime_error("Invalid GGUF tensor shape for " + p + "attn_kv_a_norm.weight");
+            }
+            lw.attn_k_b = opt(p + "attn_k_b.weight");
+            lw.attn_v_b = opt(p + "attn_v_b.weight");
+            lw.attn_kv_b = opt(p + "attn_kv_b.weight");
+            if (lw.attn_k_b && lw.attn_v_b) {
+                if (lw.attn_k_b->ne0 != cfg_.qk_nope_head_dim ||
+                    lw.attn_k_b->ne1 != cfg_.kv_lora_rank ||
+                    lw.attn_k_b->ne2 != cfg_.n_heads) {
+                    throw std::runtime_error("Invalid GGUF tensor shape for " + p + "attn_k_b.weight");
+                }
+                if (lw.attn_v_b->ne0 != cfg_.kv_lora_rank ||
+                    lw.attn_v_b->ne1 != cfg_.v_head_dim ||
+                    lw.attn_v_b->ne2 != cfg_.n_heads) {
+                    throw std::runtime_error("Invalid GGUF tensor shape for " + p + "attn_v_b.weight");
+                }
+            } else if (lw.attn_kv_b) {
+                check_shape(lw.attn_kv_b, cfg_.kv_lora_rank,
+                            static_cast<uint64_t>(cfg_.n_heads) * (cfg_.qk_nope_head_dim + cfg_.v_head_dim),
+                            p + "attn_kv_b.weight");
+            } else {
+                throw std::runtime_error("Missing MLA attn_k_b/attn_v_b or attn_kv_b in " + p);
+            }
+            lw.wo = req(p + "attn_output.weight");
+            check_shape(lw.wo, static_cast<uint64_t>(cfg_.n_heads) * cfg_.v_head_dim,
+                        cfg_.d_model, p + "attn_output.weight");
+        } else {
+            lw.wq = req(p + "attn_q.weight");
+            check_shape(lw.wq, cfg_.d_model, q_dim, p + "attn_q.weight");
+            lw.bq = opt(p + "attn_q.bias");
+            if (lw.bq && lw.bq->ne0 != q_dim) {
+                throw std::runtime_error("Invalid GGUF tensor shape for " + p + "attn_q.bias");
+            }
+            lw.wk = req(p + "attn_k.weight");
+            check_shape(lw.wk, cfg_.d_model, kv_dim, p + "attn_k.weight");
+            lw.bk = opt(p + "attn_k.bias");
+            if (lw.bk && lw.bk->ne0 != kv_dim) {
+                throw std::runtime_error("Invalid GGUF tensor shape for " + p + "attn_k.bias");
+            }
+            lw.wv = req(p + "attn_v.weight");
+            check_shape(lw.wv, cfg_.d_model, kv_dim, p + "attn_v.weight");
+            lw.bv = opt(p + "attn_v.bias");
+            if (lw.bv && lw.bv->ne0 != kv_dim) {
+                throw std::runtime_error("Invalid GGUF tensor shape for " + p + "attn_v.bias");
+            }
+            lw.wo = req(p + "attn_output.weight");
+            check_shape(lw.wo, q_dim, cfg_.d_model, p + "attn_output.weight");
+        }
+        lw.ffn_norm = req(p + "ffn_norm.weight");
+        if (lw.ffn_norm->ne0 != cfg_.d_model) {
             throw std::runtime_error("Invalid GGUF tensor shape for " + p + "ffn_norm.weight");
         }
-        layers_[l].w_gate = req(p + "ffn_gate.weight");
-        check_shape(layers_[l].w_gate, cfg_.d_model, cfg_.ffn_dim, p + "ffn_gate.weight");
-        layers_[l].w_up = req(p + "ffn_up.weight");
-        check_shape(layers_[l].w_up, cfg_.d_model, cfg_.ffn_dim, p + "ffn_up.weight");
-        layers_[l].w_down = req(p + "ffn_down.weight");
-        check_shape(layers_[l].w_down, cfg_.ffn_dim, cfg_.d_model, p + "ffn_down.weight");
+        lw.ffn_post_norm = opt(p + "post_ffw_norm.weight");
+        if (!lw.ffn_post_norm) lw.ffn_post_norm = opt(p + "ffn_post_norm.weight");
+        if (lw.ffn_post_norm && lw.ffn_post_norm->ne0 != cfg_.d_model) {
+            throw std::runtime_error("Invalid GGUF tensor shape for " + p + "post_ffw_norm.weight");
+        }
+
+        lw.ffn_gate_inp = opt(p + "ffn_gate_inp.weight");
+        if (lw.ffn_gate_inp) {
+            if (lw.ffn_gate_inp->ne1 > std::numeric_limits<uint32_t>::max()) {
+                throw std::runtime_error("MoE ffn_gate_inp ne1 exceeds uint32_t in " + p);
+            }
+            if (cfg_.n_experts == 0) cfg_.n_experts = static_cast<uint32_t>(lw.ffn_gate_inp->ne1);
+            check_shape(lw.ffn_gate_inp, cfg_.d_model, cfg_.n_experts, p + "ffn_gate_inp.weight");
+            if (cfg_.n_experts_used == 0 || cfg_.n_experts_used > cfg_.n_experts) {
+                throw std::runtime_error("Invalid expert_used_count for MoE layer " + p);
+            }
+            lw.ffn_gate_inp_b = opt(p + "ffn_gate_inp.bias");
+            if (!lw.ffn_gate_inp_b) lw.ffn_gate_inp_b = opt(p + "exp_probs_b.bias");
+            if (lw.ffn_gate_inp_b && lw.ffn_gate_inp_b->ne0 < cfg_.n_experts) {
+                throw std::runtime_error("Invalid GGUF router bias shape for " + p);
+            }
+
+            lw.ffn_gate_exps = opt(p + "ffn_gate_exps.weight");
+            lw.ffn_up_exps = opt(p + "ffn_up_exps.weight");
+            lw.ffn_down_exps = opt(p + "ffn_down_exps.weight");
+            if (lw.ffn_gate_exps && lw.ffn_up_exps && lw.ffn_down_exps) {
+                if (lw.ffn_gate_exps->ne1 > std::numeric_limits<uint32_t>::max()) {
+                    throw std::runtime_error("MoE expert_ffn_dim exceeds uint32_t in " + p);
+                }
+                if (cfg_.expert_ffn_dim == 0) cfg_.expert_ffn_dim = static_cast<uint32_t>(lw.ffn_gate_exps->ne1);
+                if (cfg_.expert_ffn_dim == 0 || cfg_.expert_ffn_dim % 32 != 0) {
+                    throw std::runtime_error("MoE expert_ffn_dim must be positive multiple of 32");
+                }
+                auto check_3d = [](const TensorView* tv, uint64_t e0, uint64_t e1, uint64_t e2, const std::string& nm) {
+                    if (tv->ne0 != e0 || tv->ne1 != e1 || tv->ne2 != e2 || tv->ne3 != 1) {
+                        throw std::runtime_error("Invalid 3D MoE tensor shape for " + nm);
+                    }
+                };
+                check_3d(lw.ffn_gate_exps, cfg_.d_model, cfg_.expert_ffn_dim, cfg_.n_experts, p + "ffn_gate_exps.weight");
+                check_3d(lw.ffn_up_exps, cfg_.d_model, cfg_.expert_ffn_dim, cfg_.n_experts, p + "ffn_up_exps.weight");
+                check_3d(lw.ffn_down_exps, cfg_.expert_ffn_dim, cfg_.d_model, cfg_.n_experts, p + "ffn_down_exps.weight");
+            } else {
+                lw.ffn_gate_split.resize(cfg_.n_experts, nullptr);
+                lw.ffn_up_split.resize(cfg_.n_experts, nullptr);
+                lw.ffn_down_split.resize(cfg_.n_experts, nullptr);
+                auto check_2d = [&](const TensorView* tv, uint64_t e0, uint64_t e1, const std::string& nm) {
+                    if (tv->ne0 != e0 || tv->ne1 != e1 || tv->ne2 != 1 || tv->ne3 != 1) {
+                        throw std::runtime_error("Invalid 2D split MoE tensor shape for " + nm);
+                    }
+                };
+                for (uint32_t e = 0; e < cfg_.n_experts; ++e) {
+                    const std::string es = std::to_string(e);
+                    const TensorView* ge = req(p + "ffn_gate." + es + ".weight");
+                    const TensorView* ue = req(p + "ffn_up." + es + ".weight");
+                    const TensorView* de = req(p + "ffn_down." + es + ".weight");
+                    if (ge->ne1 > std::numeric_limits<uint32_t>::max()) {
+                        throw std::runtime_error("MoE split expert_ffn_dim exceeds uint32_t in " + p);
+                    }
+                    if (cfg_.expert_ffn_dim == 0) cfg_.expert_ffn_dim = static_cast<uint32_t>(ge->ne1);
+                    if (cfg_.expert_ffn_dim == 0 || cfg_.expert_ffn_dim % 32 != 0) {
+                        throw std::runtime_error("MoE expert_ffn_dim must be positive multiple of 32");
+                    }
+                    check_2d(ge, cfg_.d_model, cfg_.expert_ffn_dim, p + "ffn_gate." + es + ".weight");
+                    check_2d(ue, cfg_.d_model, cfg_.expert_ffn_dim, p + "ffn_up." + es + ".weight");
+                    check_2d(de, cfg_.expert_ffn_dim, cfg_.d_model, p + "ffn_down." + es + ".weight");
+                    lw.ffn_gate_split[e] = ge;
+                    lw.ffn_up_split[e] = ue;
+                    lw.ffn_down_split[e] = de;
+                }
+            }
+
+            lw.ffn_gate_shexp = opt(p + "ffn_gate_shexp.weight");
+            lw.ffn_up_shexp = opt(p + "ffn_up_shexp.weight");
+            lw.ffn_down_shexp = opt(p + "ffn_down_shexp.weight");
+            lw.ffn_gate_inp_shexp = opt(p + "ffn_gate_inp_shexp.weight");
+            if (lw.ffn_gate_shexp || lw.ffn_up_shexp || lw.ffn_down_shexp) {
+                if (!lw.ffn_gate_shexp || !lw.ffn_up_shexp || !lw.ffn_down_shexp) {
+                    throw std::runtime_error("Incomplete shared expert tensors in " + p);
+                }
+                if (lw.ffn_gate_shexp->ne1 > std::numeric_limits<uint32_t>::max()) {
+                    throw std::runtime_error("Shared expert ffn_dim exceeds uint32_t in " + p);
+                }
+                const uint32_t sh_dim = static_cast<uint32_t>(lw.ffn_gate_shexp->ne1);
+                if (sh_dim == 0 || sh_dim % 32 != 0) {
+                    throw std::runtime_error("Shared expert ffn_dim must be positive multiple of 32 in " + p);
+                }
+                cfg_.shared_ffn_dim = std::max(cfg_.shared_ffn_dim, sh_dim);
+                check_shape(lw.ffn_gate_shexp, cfg_.d_model, sh_dim, p + "ffn_gate_shexp.weight");
+                check_shape(lw.ffn_up_shexp, cfg_.d_model, sh_dim, p + "ffn_up_shexp.weight");
+                check_shape(lw.ffn_down_shexp, sh_dim, cfg_.d_model, p + "ffn_down_shexp.weight");
+            }
+            if (lw.ffn_gate_inp_shexp &&
+                (lw.ffn_gate_inp_shexp->ne0 != cfg_.d_model ||
+                 lw.ffn_gate_inp_shexp->ne1 != 1 ||
+                 lw.ffn_gate_inp_shexp->ne2 != 1 ||
+                 lw.ffn_gate_inp_shexp->ne3 != 1)) {
+                throw std::runtime_error("Invalid GGUF tensor shape for " + p + "ffn_gate_inp_shexp.weight");
+            }
+        } else {
+            lw.w_gate = req(p + "ffn_gate.weight");
+            check_shape(lw.w_gate, cfg_.d_model, cfg_.ffn_dim, p + "ffn_gate.weight");
+            lw.w_up = req(p + "ffn_up.weight");
+            check_shape(lw.w_up, cfg_.d_model, cfg_.ffn_dim, p + "ffn_up.weight");
+            lw.w_down = req(p + "ffn_down.weight");
+            check_shape(lw.w_down, cfg_.ffn_dim, cfg_.d_model, p + "ffn_down.weight");
+        }
     }
     guard.armed = false;
 }
@@ -2637,6 +2999,13 @@ ChatTemplateKind GgufModel::detect_chat_template() const {
         token_to_id_.count("<|eot_id|>")) {
         return ChatTemplateKind::LLAMA3;
     }
+    if (cfg_.chat_template.find("<start_of_turn>") != std::string::npos ||
+        token_to_id_.count("<start_of_turn>")) {
+        return ChatTemplateKind::GEMMA;
+    }
+    if (cfg_.chat_template.find("[INST]") != std::string::npos) {
+        return ChatTemplateKind::MISTRAL;
+    }
     return ChatTemplateKind::GENERIC;
 }
 
@@ -2658,6 +3027,17 @@ std::string GgufModel::format_chat_prompt(const std::vector<ChatMessage>& messag
             out += "<|start_header_id|>" + m.role + "<|end_header_id|>\n\n" + m.content + "<|eot_id|>";
         }
         if (add_generation_prompt) out += "<|start_header_id|>assistant<|end_header_id|>\n\n";
+    } else if (kind == ChatTemplateKind::GEMMA) {
+        for (const auto& m : messages) {
+            const std::string role = (m.role == "assistant") ? "model" : m.role;
+            out += "<start_of_turn>" + role + "\n" + m.content + "<end_of_turn>\n";
+        }
+        if (add_generation_prompt) out += "<start_of_turn>model\n";
+    } else if (kind == ChatTemplateKind::MISTRAL) {
+        for (const auto& m : messages) {
+            if (m.role == "user") out += "[INST] " + m.content + " [/INST]";
+            else out += m.content;
+        }
     } else {
         for (const auto& m : messages) {
             std::string label = m.role;
@@ -2786,7 +3166,8 @@ int32_t GgufModel::sample_logits(std::vector<float>& logits,
 }
 
 void GgufModel::dequantize_row(const TensorView& t, size_t row_idx, float* dst) {
-    if (row_idx >= t.ne1) {
+    const uint64_t total_rows = t.ne1 * std::max<uint64_t>(t.ne2, 1) * std::max<uint64_t>(t.ne3, 1);
+    if (row_idx >= total_rows) {
         throw std::out_of_range("dequantize_row index out of bounds for tensor " + t.name);
     }
     const size_t row_bytes = ggml_row_bytes(t.type, t.ne0);
@@ -2920,10 +3301,17 @@ void GgufModel::dequantize_row(const TensorView& t, size_t row_idx, float* dst) 
             }
             return;
         }
+        case GgmlType::Q2_K:
         case GgmlType::Q3_K:
         case GgmlType::Q5_K:
+        case GgmlType::IQ2_XXS:
+        case GgmlType::IQ2_XS:
+        case GgmlType::IQ3_XXS:
+        case GgmlType::IQ3_S:
         case GgmlType::IQ4_NL:
         case GgmlType::IQ4_XS:
+        case GgmlType::BF16:
+        case GgmlType::MXFP4:
             quants_extra::dequantize_extra_row(static_cast<uint32_t>(t.type), src, t.ne0, dst);
             return;
     }
@@ -2974,18 +3362,22 @@ void GgufModel::quantize_q8_0(const float* x, size_t n, BlockQ8_0* out) {
     for (size_t b = 0; b < nb; ++b) {
         const float* xb = x + b * 32;
         float amax = 0.0f;
-        for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(xb[j]));
+        for (int j = 0; j < 32; ++j) {
+            if (std::isfinite(xb[j])) amax = std::max(amax, std::fabs(xb[j]));
+        }
         const float d = amax / 127.0f;
         const float id = (d > 0.0f) ? (127.0f / amax) : 0.0f;
         out[b].d = d;
         int32_t s_lo = 0, s_hi = 0;
         for (int j = 0; j < 16; ++j) {
-            int8_t q = static_cast<int8_t>(std::clamp(static_cast<int>(std::lrintf(xb[j] * id)), -127, 127));
+            const float v = std::isfinite(xb[j]) ? xb[j] * id : 0.0f;
+            int8_t q = static_cast<int8_t>(std::clamp(static_cast<int>(std::lrintf(v)), -127, 127));
             out[b].qs[j] = q;
             s_lo += q;
         }
         for (int j = 16; j < 32; ++j) {
-            int8_t q = static_cast<int8_t>(std::clamp(static_cast<int>(std::lrintf(xb[j] * id)), -127, 127));
+            const float v = std::isfinite(xb[j]) ? xb[j] * id : 0.0f;
+            int8_t q = static_cast<int8_t>(std::clamp(static_cast<int>(std::lrintf(v)), -127, 127));
             out[b].qs[j] = q;
             s_hi += q;
         }
@@ -3009,14 +3401,14 @@ float GgufModel::dot_quant_row(GgmlType type, const void* row_ptr, size_t cols,
     if (type == GgmlType::Q6_K && x_q8) {
         return dot_row_q6_K_q8_0(static_cast<const RawBlockQ6_K*>(row_ptr), x_q8, cols / 256);
     }
-    if (quants_extra::is_extra_quant(static_cast<uint32_t>(type))) {
-        if (x_q8) {
+    if (quants_extra::is_fast_q8_extra_quant(static_cast<uint32_t>(type))) {
+        if (x_q8 && (type != GgmlType::BF16 || (cols % 32 == 0))) {
             return quants_extra::dot_extra_row_q8_0(static_cast<uint32_t>(type), row_ptr, cols, x_q8);
         }
         if (x_f32) {
             return quants_extra::dot_extra_row_f32(static_cast<uint32_t>(type), row_ptr, cols, x_f32);
         }
-        throw std::invalid_argument("dot_quant_row requires x_f32 or x_q8");
+        throw std::invalid_argument("dot_quant_row requires x_f32 for BF16 when cols is not a multiple of 32");
     }
     const float* xf = x_f32;
     thread_local std::vector<float> tmp_x;
@@ -3152,7 +3544,8 @@ void GgufModel::matbatch(const TensorView& W, const TensorView* bias,
     const bool use_fused = (x_batch_q8 != nullptr) &&
                            (W.type == GgmlType::Q4_0 || W.type == GgmlType::Q8_0 ||
                             W.type == GgmlType::Q4_K || W.type == GgmlType::Q6_K ||
-                            quants_extra::is_extra_quant(static_cast<uint32_t>(W.type)));
+                            (quants_extra::is_fast_q8_extra_quant(static_cast<uint32_t>(W.type)) &&
+                             (W.type != GgmlType::BF16 || (cols % 32 == 0))));
 
     std::vector<float> x_scratch;
     const float* xf_base = x_batch_f32;
@@ -3296,10 +3689,20 @@ void GgufModel::matbatch(const TensorView& W, const TensorView* bias,
                         }
                         break;
                     }
+                    case GgmlType::Q4_1:
+                    case GgmlType::Q5_0:
+                    case GgmlType::Q5_1:
+                    case GgmlType::Q2_K:
                     case GgmlType::Q3_K:
                     case GgmlType::Q5_K:
+                    case GgmlType::IQ2_XXS:
+                    case GgmlType::IQ2_XS:
+                    case GgmlType::IQ3_XXS:
+                    case GgmlType::IQ3_S:
                     case GgmlType::IQ4_NL:
-                    case GgmlType::IQ4_XS: {
+                    case GgmlType::IQ4_XS:
+                    case GgmlType::BF16:
+                    case GgmlType::MXFP4: {
                         const uint32_t qt = static_cast<uint32_t>(W.type);
                         for (size_t b = 0; b < batch_size; ++b) {
                             y_batch_out[b * rows + r] = quants_extra::dot_extra_row_q8_0(qt, rptr, cols, x_batch_q8 + b * nb_q8) + bval;
@@ -3330,6 +3733,10 @@ void GgufModel::matbatch(const TensorView& W, const TensorView* bias,
     });
 }
 
+size_t GgufModel::tensor_row_bytes(GgmlType type, uint64_t ne0) {
+    return ggml_row_bytes(type, ne0);
+}
+
 void GgufModel::rms_norm(const float* x, const TensorView& weight, float eps, size_t n, float* y) {
     double ss = 0.0;
     for (size_t i = 0; i < n; ++i) ss += static_cast<double>(x[i]) * static_cast<double>(x[i]);
@@ -3344,6 +3751,21 @@ void GgufModel::rms_norm(const float* x, const TensorView& weight, float eps, si
     }
 }
 
+void GgufModel::apply_qk_norm(float* x, const TensorView* weight, float eps, uint32_t n_heads, uint32_t head_dim) {
+    if (!weight || !x || n_heads == 0 || head_dim == 0) return;
+    if (weight->ne0 == head_dim) {
+        for (uint32_t h = 0; h < n_heads; ++h) {
+            float* hx = x + static_cast<size_t>(h) * head_dim;
+            rms_norm(hx, *weight, eps, head_dim, hx);
+        }
+    } else {
+        const size_t full = static_cast<size_t>(n_heads) * head_dim;
+        if (weight->ne0 >= full) {
+            rms_norm(x, *weight, eps, full, x);
+        }
+    }
+}
+
 RopeCache GgufModel::make_rope_cache(uint32_t head_dim, uint32_t pos, float theta, bool neox) {
     const uint32_t half = head_dim / 2;
     RopeCache rc;
@@ -3355,6 +3777,60 @@ RopeCache GgufModel::make_rope_cache(uint32_t head_dim, uint32_t pos, float thet
         const float ang = static_cast<float>(pos) * freq;
         rc.cos_val[i] = std::cos(ang);
         rc.sin_val[i] = std::sin(ang);
+    }
+    return rc;
+}
+
+RopeCache GgufModel::make_rope_cache_for_model(const ModelConfig& cfg, const TensorView* rope_freqs, uint32_t pos) {
+    const uint32_t head_dim = cfg.head_dim;
+    const uint32_t rope_dim = (cfg.rope_dim > 0 && cfg.rope_dim <= head_dim) ? cfg.rope_dim : head_dim;
+    const uint32_t half = head_dim / 2;
+    const uint32_t rope_half = rope_dim / 2;
+    RopeCache rc;
+    rc.cos_val.assign(half, 1.0f);
+    rc.sin_val.assign(half, 0.0f);
+    rc.neox = cfg.rope_neox;
+
+    std::vector<float> freq_factors;
+    if (rope_freqs && rope_freqs->ne0 >= rope_half) {
+        freq_factors.resize(rope_freqs->ne0);
+        dequantize_row(*rope_freqs, 0, freq_factors.data());
+    }
+
+    const bool use_yarn = (cfg.rope_scaling_type == "yarn" && cfg.rope_orig_ctx > 0 &&
+                           cfg.rope_theta > 1.0f &&
+                           cfg.rope_freq_scale > 0.0f && cfg.rope_freq_scale < 1.0f);
+    const float mscale = cfg.effective_rope_mscale();
+    const float rope_scale = cfg.is_mla() ? 1.0f : mscale;
+    float low = 0.0f, high = 0.0f;
+    if (use_yarn) {
+        auto find_dim = [&](float n_rot) -> float {
+            return static_cast<float>(rope_dim) *
+                   std::log(static_cast<float>(cfg.rope_orig_ctx) / (n_rot * 2.0f * 3.14159265358979323846f)) /
+                   (2.0f * std::log(cfg.rope_theta));
+        };
+        low = std::max(0.0f, std::floor(find_dim(cfg.yarn_beta_fast)));
+        high = std::min(static_cast<float>(rope_dim - 1), std::ceil(find_dim(cfg.yarn_beta_slow)));
+    }
+
+    for (uint32_t i = 0; i < rope_half; ++i) {
+        float freq = 1.0f / std::pow(cfg.rope_theta, static_cast<float>(2 * i) / static_cast<float>(rope_dim));
+        if (!freq_factors.empty()) {
+            freq /= freq_factors[i];
+        }
+        if (use_yarn) {
+            const float denom = std::max(high - low, 0.001f);
+            const float ramp = std::clamp((static_cast<float>(i) - low) / denom, 0.0f, 1.0f);
+            const float interp = freq * cfg.rope_freq_scale;
+            const float ext = (cfg.yarn_ext_factor >= 0.0f) ? cfg.yarn_ext_factor : 1.0f;
+            const float y_mix = (1.0f - ramp) * ext;
+            freq = interp * (1.0f - y_mix) + freq * y_mix;
+        } else {
+            freq *= cfg.rope_freq_scale;
+        }
+        const float ang = static_cast<float>(pos) * freq;
+        rc.cos_val[i] = std::cos(ang) * rope_scale;
+        rc.sin_val[i] = std::sin(ang) * rope_scale;
     }
     return rc;
 }
@@ -3401,12 +3877,146 @@ void GgufModel::forward_ffn_residual(uint32_t layer_idx, float* h_inout,
     quantize_q8_0(scratch_norm, D, scratch_q8);
     matvec(*lw.w_gate, nullptr, scratch_norm, scratch_q8, scratch_gate, num_threads);
     matvec(*lw.w_up, nullptr, scratch_norm, scratch_q8, scratch_up, num_threads);
-    for (size_t i = 0; i < FFN; ++i) {
-        const float g = scratch_gate[i];
-        scratch_gate[i] = (g / (1.0f + std::exp(-g))) * scratch_up[i];
+    if (cfg_.ffn_geglu) {
+        for (size_t i = 0; i < FFN; ++i) {
+            const float g = scratch_gate[i];
+            const float t = 0.7978845608028654f * (g + 0.044715f * g * g * g);
+            scratch_gate[i] = 0.5f * g * (1.0f + std::tanh(t)) * scratch_up[i];
+        }
+    } else {
+        for (size_t i = 0; i < FFN; ++i) {
+            const float g = scratch_gate[i];
+            scratch_gate[i] = (g / (1.0f + std::exp(-g))) * scratch_up[i];
+        }
     }
     quantize_q8_0(scratch_gate, FFN, scratch_ffn_q8);
     matvec(*lw.w_down, nullptr, scratch_gate, scratch_ffn_q8, scratch_proj, num_threads);
+    if (lw.ffn_post_norm) {
+        rms_norm(scratch_proj, *lw.ffn_post_norm, cfg_.rms_eps, D, scratch_proj);
+    }
+    for (size_t i = 0; i < D; ++i) h_inout[i] += scratch_proj[i];
+}
+
+void GgufModel::forward_moe_residual(uint32_t layer_idx, float* h_inout,
+                                     float* scratch_norm, BlockQ8_0* scratch_q8,
+                                     float* router_logits,
+                                     float* scratch_gate, float* scratch_up,
+                                     BlockQ8_0* scratch_ffn_q8,
+                                     float* scratch_exp_out, float* scratch_proj,
+                                     float* shexp_gate, float* shexp_up,
+                                     BlockQ8_0* shexp_q8,
+                                     int num_threads) const {
+    const auto& lw = layers_.at(layer_idx);
+    const size_t D = cfg_.d_model;
+    const uint32_t E = cfg_.n_experts;
+    const uint32_t K = cfg_.n_experts_used;
+    const size_t EFF = cfg_.expert_ffn_dim;
+
+    rms_norm(h_inout, *lw.ffn_norm, cfg_.rms_eps, D, scratch_norm);
+    quantize_q8_0(scratch_norm, D, scratch_q8);
+    matvec(*lw.ffn_gate_inp, lw.ffn_gate_inp_b, scratch_norm, scratch_q8, router_logits, num_threads);
+
+    std::vector<float> probs(E, 0.0f);
+    if (cfg_.expert_gating_func == 2) {
+        for (uint32_t e = 0; e < E; ++e) {
+            probs[e] = std::isfinite(router_logits[e])
+                ? (1.0f / (1.0f + std::exp(-router_logits[e])))
+                : 0.0f;
+        }
+    } else {
+        float max_l = -std::numeric_limits<float>::infinity();
+        for (uint32_t e = 0; e < E; ++e) {
+            if (std::isfinite(router_logits[e])) {
+                max_l = std::max(max_l, router_logits[e]);
+            }
+        }
+        if (std::isfinite(max_l)) {
+            float sum_e = 0.0f;
+            for (uint32_t e = 0; e < E; ++e) {
+                probs[e] = std::isfinite(router_logits[e]) ? std::exp(router_logits[e] - max_l) : 0.0f;
+                sum_e += probs[e];
+            }
+            const float inv = (sum_e > 0.0f && std::isfinite(sum_e)) ? (1.0f / sum_e) : 0.0f;
+            for (uint32_t e = 0; e < E; ++e) probs[e] *= inv;
+        }
+    }
+
+    std::vector<std::pair<float, uint32_t>> topk;
+    topk.reserve(E);
+    for (uint32_t e = 0; e < E; ++e) {
+        const float p = std::isfinite(probs[e]) ? probs[e] : 0.0f;
+        topk.emplace_back(p, e);
+    }
+    auto cmp = [](const std::pair<float, uint32_t>& a, const std::pair<float, uint32_t>& b) {
+        return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+    };
+    const uint32_t k_eff = std::min(K, E);
+    std::partial_sort(topk.begin(), topk.begin() + static_cast<std::ptrdiff_t>(k_eff), topk.end(), cmp);
+    topk.resize(k_eff);
+
+    if (cfg_.expert_weights_norm) {
+        float sum_w = 0.0f;
+        for (const auto& kw : topk) sum_w += kw.first;
+        const float inv_w = (sum_w > 0.0f) ? (1.0f / sum_w) : 0.0f;
+        for (auto& kw : topk) kw.first *= inv_w;
+    }
+    if (cfg_.expert_weights_scale != 1.0f) {
+        for (auto& kw : topk) kw.first *= cfg_.expert_weights_scale;
+    }
+
+    std::memset(scratch_proj, 0, D * sizeof(float));
+    auto activate_inplace = [&](float* g_buf, const float* u_buf, size_t n) {
+        if (cfg_.ffn_geglu) {
+            for (size_t i = 0; i < n; ++i) {
+                const float g = g_buf[i];
+                const float t = 0.7978845608028654f * (g + 0.044715f * g * g * g);
+                g_buf[i] = 0.5f * g * (1.0f + std::tanh(t)) * u_buf[i];
+            }
+        } else {
+            for (size_t i = 0; i < n; ++i) {
+                const float g = g_buf[i];
+                g_buf[i] = (g / (1.0f + std::exp(-g))) * u_buf[i];
+            }
+        }
+    };
+
+    const bool stacked = (lw.ffn_gate_exps && lw.ffn_up_exps && lw.ffn_down_exps);
+    const size_t g_rb = stacked ? ggml_row_bytes(lw.ffn_gate_exps->type, lw.ffn_gate_exps->ne0) : 0;
+    const size_t u_rb = stacked ? ggml_row_bytes(lw.ffn_up_exps->type, lw.ffn_up_exps->ne0) : 0;
+    const size_t d_rb = stacked ? ggml_row_bytes(lw.ffn_down_exps->type, lw.ffn_down_exps->ne0) : 0;
+
+    for (const auto& [w_exp, exp_id] : topk) {
+        const TensorView wg = stacked ? lw.ffn_gate_exps->slice_2d(exp_id, g_rb) : *lw.ffn_gate_split.at(exp_id);
+        const TensorView wu = stacked ? lw.ffn_up_exps->slice_2d(exp_id, u_rb) : *lw.ffn_up_split.at(exp_id);
+        const TensorView wd = stacked ? lw.ffn_down_exps->slice_2d(exp_id, d_rb) : *lw.ffn_down_split.at(exp_id);
+
+        matvec(wg, nullptr, scratch_norm, scratch_q8, scratch_gate, num_threads);
+        matvec(wu, nullptr, scratch_norm, scratch_q8, scratch_up, num_threads);
+        activate_inplace(scratch_gate, scratch_up, EFF);
+        quantize_q8_0(scratch_gate, EFF, scratch_ffn_q8);
+        matvec(wd, nullptr, scratch_gate, scratch_ffn_q8, scratch_exp_out, num_threads);
+        for (size_t i = 0; i < D; ++i) scratch_proj[i] += w_exp * scratch_exp_out[i];
+    }
+
+    if (lw.ffn_gate_shexp && lw.ffn_up_shexp && lw.ffn_down_shexp) {
+        const size_t SFF = static_cast<size_t>(lw.ffn_gate_shexp->ne1);
+        matvec(*lw.ffn_gate_shexp, nullptr, scratch_norm, scratch_q8, shexp_gate, num_threads);
+        matvec(*lw.ffn_up_shexp, nullptr, scratch_norm, scratch_q8, shexp_up, num_threads);
+        activate_inplace(shexp_gate, shexp_up, SFF);
+        quantize_q8_0(shexp_gate, SFF, shexp_q8);
+        matvec(*lw.ffn_down_shexp, nullptr, shexp_gate, shexp_q8, scratch_exp_out, num_threads);
+        float alpha = 1.0f;
+        if (lw.ffn_gate_inp_shexp) {
+            float dot = 0.0f;
+            matvec(*lw.ffn_gate_inp_shexp, nullptr, scratch_norm, scratch_q8, &dot, 1);
+            alpha = 1.0f / (1.0f + std::exp(-dot));
+        }
+        for (size_t i = 0; i < D; ++i) scratch_proj[i] += alpha * scratch_exp_out[i];
+    }
+
+    if (lw.ffn_post_norm) {
+        rms_norm(scratch_proj, *lw.ffn_post_norm, cfg_.rms_eps, D, scratch_proj);
+    }
     for (size_t i = 0; i < D; ++i) h_inout[i] += scratch_proj[i];
 }
 
