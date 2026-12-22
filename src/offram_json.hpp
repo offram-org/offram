@@ -1,17 +1,51 @@
 #ifndef OFFRAM_JSON_HPP
 #define OFFRAM_JSON_HPP
 
+#include <cerrno>
 #include <charconv>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <utility>
 #include <vector>
+#ifdef __APPLE__
+#include <xlocale.h>
+#endif
 
 namespace offram {
+
+// Portable C-locale decimal double parser: Apple libc++ < Xcode 26 lacks float std::from_chars.
+inline bool parse_ascii_double(const char* begin, const char* end, double& out) {
+    if (begin == nullptr || end == nullptr || begin >= end) return false;
+#if defined(__APPLE__)
+    const char c0 = *begin;
+    if (c0 == '+' || c0 == ' ' || c0 == '\t' || c0 == '\r' || c0 == '\n') return false;
+    for (const char* p = begin; p < end; ++p) {
+        if (*p == 'x' || *p == 'X' || *p == 'p' || *p == 'P') return false;
+    }
+    const std::string tmp(begin, end);
+    errno = 0;
+    char* endptr = nullptr;
+    const double val = ::strtod_l(tmp.c_str(), &endptr, nullptr);
+    if (errno != 0 || endptr != tmp.c_str() + tmp.size() || !std::isfinite(val)) {
+        return false;
+    }
+    out = val;
+    return true;
+#else
+    double val = 0.0;
+    auto [ptr, ec] = std::from_chars(begin, end, val);
+    if (ec != std::errc{} || ptr != end || !std::isfinite(val)) {
+        return false;
+    }
+    out = val;
+    return true;
+#endif
+}
 
 struct JsonValue {
     enum class Kind { Null, Bool, Number, String, Array, Object };
@@ -315,8 +349,7 @@ private:
         double val = 0.0;
         const char* begin = input_.data() + start;
         const char* end = input_.data() + pos_;
-        auto [ptr, ec] = std::from_chars(begin, end, val);
-        if (ec != std::errc{} || ptr != end || !std::isfinite(val)) {
+        if (!parse_ascii_double(begin, end, val)) {
             return fail("JSON number out of range");
         }
 

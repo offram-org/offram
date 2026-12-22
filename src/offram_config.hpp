@@ -314,8 +314,7 @@ inline double parse_strict_double(std::string_view val, const std::string& key) 
     double parsed = 0.0;
     const char* begin = val.data();
     const char* end = val.data() + val.size();
-    auto [ptr, ec] = std::from_chars(begin, end, parsed);
-    if (ec != std::errc{} || ptr != end || !std::isfinite(parsed)) {
+    if (!parse_ascii_double(begin, end, parsed)) {
         throw std::runtime_error("Invalid numeric value '" + std::string(val) + "' for '" + key + "'");
     }
     return parsed;
