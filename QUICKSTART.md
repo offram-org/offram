@@ -12,6 +12,7 @@ Pre-built release (Linux / macOS; `AVX2` enabled on x86_64):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/offram-org/offram/main/scripts/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
 offram doctor
 ```
 
@@ -19,6 +20,7 @@ Or build from source (installs `build/bin/offram` into `~/.local/bin/offram`, no
 
 ```bash
 make install
+export PATH="$HOME/.local/bin:$PATH"
 offram doctor
 ```
 
@@ -38,15 +40,18 @@ offram rm qwen2.5:3b             # aliases: remove, delete
 ## 3. Chat & One-Shot Inference (`offram run`)
 
 ```bash
-# Interactive REPL (auto-pulls if missing)
-offram run qwen2.5:3b
+# Instant non-blocking chat (auto-pulls Qwen3-4B; --in-memory skips first-run SSD prompt)
+offram run qwen3:4b --in-memory
+
+# Interactive REPL with persistent SSD setup wizard on first launch
+offram run qwen3:4b
 
 # llama-cli style one-shot prompt
-offram -m qwen2.5:3b -p "Name the capital of France in one word." -n 32 --temp 0
+offram -m qwen3:4b -p "Name the capital of France in one word." -n 32 --temp 0 --in-memory
 
 # Pipe from stdin
-echo "Explain io_uring in 3 short bullet points." | offram run qwen2.5:3b
-offram run --raw qwen2.5:3b "The capital of France is"   # no chat template
+echo "Explain io_uring in 3 short bullet points." | offram run qwen2.5:3b --in-memory
+offram run --raw qwen2.5:3b "The capital of France is" --in-memory   # no chat template
 ```
 
 REPL commands: `/?` / `/help`, `"""` multiline blocks, `Ctrl+C` (cancel active turn without exiting), `/set system|temperature|num_ctx|verbose`, `/show`, `/stats`, `/clear`, `/bye` (`/exit`, `/quit`, `Ctrl+D`).

@@ -1160,9 +1160,17 @@ void test_model_catalog_and_url_resolution() {
                 url.find("Qwen2.5-3B-Instruct-GGUF") != std::string::npos,
             "Failed to resolve qwen2.5:3b alias");
     REQUIRE(resolve_pull_target("qwen2.5:7b", url, fname, &err) &&
-                fname == "qwen2.5-7b-instruct-q4_k_m.gguf" &&
+                fname == "Qwen2.5-7B-Instruct-Q4_K_M.gguf" &&
                 url.find("Qwen2.5-7B-Instruct-GGUF") != std::string::npos,
             "Failed to resolve qwen2.5:7b alias");
+    REQUIRE(resolve_pull_target("qwen3:4b", url, fname, &err) &&
+                fname == "Qwen3-4B-Q4_K_M.gguf" &&
+                url.find("Qwen3-4B-GGUF") != std::string::npos,
+            "Failed to resolve qwen3:4b alias");
+    REQUIRE(resolve_pull_target("gemma3:4b", url, fname, &err) &&
+                fname == "gemma-3-4b-it-Q4_K_M.gguf" &&
+                url.find("gemma-3-4b-it-GGUF") != std::string::npos,
+            "Failed to resolve gemma3:4b alias");
     REQUIRE(resolve_pull_target("llama3.2:3b", url, fname, &err) &&
                 fname == "Llama-3.2-3B-Instruct-Q4_K_M.gguf" &&
                 url.find("Llama-3.2-3B-Instruct-GGUF") != std::string::npos,

@@ -38,13 +38,14 @@
 ## 30-Second Start
 
 ```bash
-# macOS / Linux (pre-built binary)
+# macOS / Linux (pre-built binary; on minimal Ubuntu containers without GCC runtime: apt install libgomp1)
 curl -fsSL https://raw.githubusercontent.com/offram-org/offram/main/scripts/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
 offram doctor
 
-# Download and run a model
+# Auto-pull and run Qwen3-4B (--in-memory skips the first-run SSD setup prompt)
 offram pull qwen3:4b
-offram run qwen3:4b
+offram run qwen3:4b --in-memory
 ```
 
 Pre-built release archives ship for `linux-x86_64` (`AVX2`), `darwin-arm64`, and `windows-x86_64` (`AVX2`).
@@ -146,28 +147,28 @@ Also accepted: `hf://org/repo/path/file.gguf`, direct `https://...gguf` URLs, an
   </picture>
 </p>
 
-Measured on a `32K` direct NVMe pool (`576 MiB` `INT8` archive, pure resource comparison):
+Measured on a `32K` Linux `x86_64` (`AVX2`, Dual `io_uring + O_DIRECT`) direct NVMe pool (`Qwen2.5-3B-Instruct Q4_0`, `36` layers, `GQA 16:2`, `head_dim = 128`, `576.0 MiB` `INT8` archive, `650.8 MiB` written once, `K = 32` prefetched pages/layer):
 
 | Metric | Baseline | OffRAM | Delta |
 | :--- | :--- | :--- | :--- |
-| **Decode latency (`p50`)** | `546.7 ms/tok` (cold `OS mmap`) | **`48.1 ms/tok`** | **`11.37x` faster** (`46.3 ms` RAM ceiling) |
-| **Resident KV RAM** | `1,152.0 MiB` (`FP16` full KV) | **`76.9 MiB`** | **`-93.3%` RAM** |
-| **NVMe IO stall** | OS page-fault stall | **`0.05%`** | Async `2-layer lookahead` DMA |
+| **Decode latency (`p50`)** | `546.7 ms/tok` (cold `OS mmap`) | **`48.1 ms/tok`** | **`11.37x` faster** (`46.3 ms` RAM ceiling, `+3.80%`) |
+| **Resident KV RAM** | `1,152.0 MiB` (`FP16` full KV) | **`76.88 MiB`** (`76.9 MiB`) | **`-93.3%` RAM** |
+| **NVMe IO stall** | OS page-fault stall | **`0.05%`** | Async `2-layer lookahead` DMA (`[PASS] 7942-OMEGA`) |
 
 ### Short-context speed vs `llama.cpp` (Apple M2 Max)
 
-Measured on Apple M2 Max (`Metal`, `-ngl 99`, zero-copy weights) with [`scripts/verify_oracle_macos.py`](scripts/verify_oracle_macos.py) (`--bench-long`, `22/22 EXACT` greedy token parity against `llama-completion` across 7 synthetic architectures + 4 real models). Single-run timings on a warm laptop have roughly `±10%` thermal variance.
+Measured sequentially on a cold Apple M2 Max (`Metal`, `-ngl 99`, zero-copy weights) with [`scripts/verify_oracle_macos.py`](scripts/verify_oracle_macos.py) (`--bench-long`, `22/22 EXACT` greedy token parity against `llama-completion` across 7 synthetic CPU/Metal architecture harnesses + 4 real models). Single-run timings on a laptop have roughly `±10%` thermal variance. When both weights and full FP16/Q8 KV fit comfortably in VRAM (`<= 8K` context), pure in-VRAM `llama.cpp` has faster prefill; OffRAM is built for the `32K–128K+` KV-spill regime.
 
 | Model | Prompt | Prefill: OffRAM / `llama.cpp` | Decode: OffRAM / `llama.cpp` | Parity |
 | :--- | :--- | :---: | :---: | :---: |
-| `qwen3-4b-q4_0` | short | `287.9` / `388.4 tok/s` (`74.1%`) | `93.7` / `103.1 tok/s` (`90.9%`) | `EXACT` |
-| `qwen3-4b-q4_0` | `~301` tok | `708.9` / `948.6 tok/s` (`74.7%`) | `88.2` / `92.0 tok/s` (`95.9%`) | `EXACT` |
-| `qwen2.5-3b-instruct-q4_0` | short | `309.7` / `395.6 tok/s` (`78.3%`) | `117.9` / `120.3 tok/s` (`98.0%`) | `EXACT` |
-| `qwen2.5-3b-instruct-q4_0` | `~301` tok | `910.9` / `1217.6 tok/s` (`74.8%`) | `108.5` / `117.8 tok/s` (`92.2%`) | `EXACT` |
-| `qwen2.5-7b-instruct-1m-q4_0` | short | `170.7` / `228.0 tok/s` (`74.9%`) | `62.7` / `71.3 tok/s` (`87.9%`) | `EXACT` |
-| `qwen2.5-7b-instruct-1m-q4_0` | `~301` tok | `419.6` / `555.2 tok/s` (`75.6%`) | `61.1` / `68.3 tok/s` (`89.4%`) | `EXACT` |
-| `olmoe-1b-7b-0924-instruct-q4_k_m` | short | `554.7` / `774.0 tok/s` (`71.7%`) | `197.1` / `205.9 tok/s` (`95.7%`) | `EXACT` |
-| `olmoe-1b-7b-0924-instruct-q4_k_m` | `~301` tok | `1748.3` / `2457.9 tok/s` (`71.1%`) | `185.9` / `201.2 tok/s` (`92.4%`) | `EXACT` |
+| `qwen3-4b-q4_0` | short | `302.0` / `388.7 tok/s` (`77.7%`) | `98.0` / `103.1 tok/s` (`95.1%`) | `EXACT` |
+| `qwen3-4b-q4_0` | `~301` tok | `709.6` / `977.3 tok/s` (`72.6%`) | `91.5` / `97.8 tok/s` (`93.5%`) | `EXACT` |
+| `qwen2.5-3b-instruct-q4_0` | short | `309.4` / `403.9 tok/s` (`76.6%`) | `120.8` / `126.4 tok/s` (`95.6%`) | `EXACT` |
+| `qwen2.5-3b-instruct-q4_0` | `~301` tok | `923.6` / `1252.6 tok/s` (`73.7%`) | `113.5` / `123.5 tok/s` (`92.0%`) | `EXACT` |
+| `qwen2.5-7b-instruct-1m-q4_0` | short | `172.4` / `229.1 tok/s` (`75.3%`) | `63.8` / `70.6 tok/s` (`90.3%`) | `EXACT` |
+| `qwen2.5-7b-instruct-1m-q4_0` | `~301` tok | `436.5` / `574.8 tok/s` (`75.9%`) | `61.5` / `68.6 tok/s` (`89.7%`) | `EXACT` |
+| `olmoe-1b-7b-0924-instruct-q4_k_m` | short | `546.0` / `684.6 tok/s` (`79.8%`) | `216.1` / `221.2 tok/s` (`97.7%`) | `EXACT` |
+| `olmoe-1b-7b-0924-instruct-q4_k_m` | `~301` tok | `1805.7` / `2452.2 tok/s` (`73.6%`) | `196.9` / `217.0 tok/s` (`90.8%`) | `EXACT` |
 
 Full charts, methodology, and long-context comparisons live on **[offram.io](https://offram.io)**.
 
@@ -229,7 +230,7 @@ Developer tools: `offram-probe` (hardware and I/O probe), `offram-predict` (page
 
 ### SSD Wear Safety (`TBW Safety`)
 
-- **Default session cap:** `max_session_tbw_gb = 16` (`16 GiB`, throws `SessionWriteLimitError`; `0` = explicit unlimited).
+- **Default session cap:** `max_session_tbw_gb = 16` (`16 GiB` in `offram` CLI/server, `4 GiB` in standalone `offram-bench`/`offram-probe`; throws `SessionWriteLimitError`; `0` = explicit unlimited).
 - **Quota & free reserve:** `.offram` cache stays bounded by `max_ssd_gb` while preserving `min_free_gb = 5 GiB` via slot reuse.
 - **macOS internal SSD guard:** writes to `/` are blocked by default (`mem://`, `0 B` written) unless you opt in with `--allow-internal-ssd` or `offram storage setup` / `set`.
 

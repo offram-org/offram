@@ -12,6 +12,7 @@
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/offram-org/offram/main/scripts/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
 offram doctor
 ```
 
@@ -19,6 +20,7 @@ offram doctor
 
 ```bash
 make install
+export PATH="$HOME/.local/bin:$PATH"
 offram doctor
 ```
 
@@ -38,15 +40,18 @@ offram rm qwen2.5:3b             # алиасы: remove, delete
 ## 3. Чат и одиночный запуск (`offram run`)
 
 ```bash
-# Интерактивный REPL (с auto-pull)
-offram run qwen2.5:3b
+# Мгновенный запуск без блокирующих вопросов (auto-pull Qwen3-4B; --in-memory пропускает мастер SSD)
+offram run qwen3:4b --in-memory
+
+# Интерактивный REPL с выбором SSD/квоты на первом запуске
+offram run qwen3:4b
 
 # Одиночный запрос в стиле llama-cli
-offram -m qwen2.5:3b -p "Назови столицу Франции одним словом." -n 32 --temp 0
+offram -m qwen3:4b -p "Назови столицу Франции одним словом." -n 32 --temp 0 --in-memory
 
 # Через pipe
-echo "Объясни io_uring в 3 коротких пунктах." | offram run qwen2.5:3b
-offram run --raw qwen2.5:3b "Столица Франции это"   # без чат-шаблона
+echo "Объясни io_uring в 3 коротких пунктах." | offram run qwen2.5:3b --in-memory
+offram run --raw qwen2.5:3b "Столица Франции это" --in-memory   # без чат-шаблона
 ```
 
 Команды REPL: `/?` / `/help`, многострочные блоки `"""`, `Ctrl+C` (прерывает ответ без выхода), `/set system|temperature|num_ctx|verbose`, `/show`, `/stats`, `/clear`, `/bye` (`/exit`, `/quit`, `Ctrl+D`).
